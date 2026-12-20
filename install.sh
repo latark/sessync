@@ -11,11 +11,11 @@ say() { if ru; then echo "$2"; else echo "$1"; fi; }
 
 [ "$(uname)" = Darwin ] || { say "macOS only for now (Keychain, osascript)" "Пока только macOS (Связка ключей, osascript)"; exit 1; }
 
-say "== 1/3 Dependencies: rclone, ripgrep, jq" "== 1/3 Зависимости: rclone, ripgrep, jq"
+say "== 1/3 Dependencies: rclone, ripgrep, jq, zstd" "== 1/3 Зависимости: rclone, ripgrep, jq, zstd"
 if [ -z "${SESSYNC_SKIP_BREW:-}" ]; then
   command -v brew >/dev/null || { say "Homebrew is needed: https://brew.sh" "Нужен Homebrew: https://brew.sh"; exit 1; }
   # package:command — a command already available (from anywhere) is not installed again
-  for p in rclone:rclone ripgrep:rg jq:jq; do
+  for p in rclone:rclone ripgrep:rg jq:jq zstd:zstd; do
     command -v "${p#*:}" >/dev/null || brew install "${p%%:*}"
   done
 fi

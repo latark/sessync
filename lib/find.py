@@ -50,6 +50,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sessync" / "find"
 TEXT = CACHE / "text"
+FULL = CACHE.parent / "full"   # text copies of slimmed sessions (sessync slim), <file>.zst
 STATE = CACHE / "state.json"
 HOME = str(Path.home()).rstrip("/")
 # The storage's home folder (sessync writes it): another user name on another Mac — the folders
@@ -249,11 +250,14 @@ def update_index():
     return metas
 
 
-def search(terms, rg, base, glob):
+def search(terms, rg, base, glob, zipped=False):
     found = None
     for t in terms:
         if rg:
-            cmd = [rg, "-l", "-i", "-F", "--no-messages", "-g", glob, "-g", "!**/memory/**", "--", t, str(base)]
+            cmd = [rg, "-l", "-i", "-F", "--no-messages", *(["-z"] if zipped else []),
+                   "-g", glob, "-g", "!**/memory/**", "--", t, str(base)]
+        elif zipped:
+            return set()
         else:
             cmd = ["grep", "-rliF", f"--include={glob}", "--exclude-dir=memory", "--", t, str(base)]
         s = {Path(p) for p in subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines() if p}
@@ -271,7 +275,8 @@ def snippet(path, term, rg, raw):
     if not rg:
         return ""
     pat = "(?i).{0,80}" + rx_escape(term) + ".{0,100}"
-    out = subprocess.run([rg, "-o", "-m", "1", "-N", "--no-filename", "-e", pat, str(path)],
+    z = ["-z"] if str(path).endswith(".zst") else []
+    out = subprocess.run([rg, "-o", "-m", "1", "-N", "--no-filename", *z, "-e", pat, str(path)],
                          capture_output=True, text=True).stdout
     s = out.splitlines()[0] if out else ""
     if raw:
@@ -319,6 +324,12 @@ def main():
             main = p.parent.parent.with_suffix(".jsonl") if p.parent.name == "subagents" else p
             if main.exists():
                 hits.setdefault(str(main.relative_to(ROOT)), p)
+        if FULL.is_dir():   # what slimming cut, from the text copies
+            for p in search(a.terms, rg, FULL, "*.zst", zipped=True):
+                f = ROOT / p.relative_to(FULL).with_suffix("")
+                main = f.parent.parent.with_suffix(".jsonl") if f.parent.name == "subagents" else f
+                if main.exists():
+                    hits.setdefault(str(main.relative_to(ROOT)), p)
     elif a.terms:
         for p in search(a.terms, rg, TEXT, "*.txt"):
             hits[f"{p.parent.name}/{p.stem}.jsonl"] = p

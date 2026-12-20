@@ -11,7 +11,9 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
   tails (only appended bytes travel), attachments go whole, links as `.rclonelink`; conflicts,
   trash, mass-deletion guard, tail compaction, home-folder mapping. Details — its docstring.
 - `lib/find.py` — `sessync find`: an index of the conversations in `~/.cache/sessync/find`, reads
-  only what was appended (by offset and inode).
+  only what was appended (by offset and inode); `--raw` also searches `~/.cache/sessync/full/`.
+- `lib/slim.py` — slimming a transcript and checking it against the original (pure functions);
+  `lib/orig.py` — originals (zstd, xz without it) and the text copies without pictures for `--raw`.
 - `install.sh` / `uninstall.sh` — dependencies, the link in `~/.local/bin`, hooks and
   `cleanupPeriodDays` in `settings.json` (through `sessync hooks`), with a backup.
 - `tests/run.sh` — scenarios on several "Macs" with a local folder instead of the storage;
@@ -57,7 +59,7 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
 3. **Storage format.** crypt parameters and the layout — `v1/` (`projects/`, `history/`,
    `seg/<tree>/<file path>/<tail>`, `trash/<date>/…` (`history/<id>/<Mac>.jsonl` — prompts of a
    forgotten session), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
-   <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.xz`), `v1-check/keycheck`. The
+   <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.zst` or `.xz`), `v1-check/keycheck`. The
    check file's first line (`cc-sync key check v1`, from the tool's old name) never changes; the
    second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 3 stays otherwise),
    the third — the storage's home folder (`home /Users/…`). A tail is named
@@ -69,8 +71,8 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    mapping renames the first path component only and never touches file contents (prompt history is
    merged line by line and may be rewritten). If Claude Code starts rewriting transcripts, revisit
    all of this. **The one exception is `sessync slim`** (`lib/slim.py`, off unless turned on), in
-   this order and never otherwise: the original goes to `originals/` and is read back and compared
-   by sha256; `slim.check` passes (the same lines, ids, conversation text); the mark goes to
+   this order and never otherwise: the original goes to `originals/`, unpacks here to the same
+   sha256 and passes `rclone cryptcheck` there (no checksum — read back and compared); `slim.check` passes (the same lines, ids, conversation text); the mark goes to
    `slim/`; the slimmed file goes as the new base and the tails to `pending`; the local file is
    replaced only if unchanged and not open, keeping its mtime. Another Mac takes the slimmed version
    only if its file matches the mark's `L0`/`sig0` (its later lines go on top) and the storage

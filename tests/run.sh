@@ -803,7 +803,7 @@ for i in range(20):
                  "message": {"role": "assistant", "content": [
                      {"type": "text", "text": f"ответ номер {i}"},
                      {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": "cat big.log"}}]}})
-    out = (f"строка вывода {i} " * 900)
+    out = (f"строка вывода {i} " * 450) + f"спрятано-{sid[:8]}-{i} " + (f"строка вывода {i} " * 450)
     rows.append({"type": "user", "uuid": r, "parentUuid": a, "sessionId": sid,
                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": out}]},
                  "toolUseResult": {"stdout": out, "stderr": ""}})
@@ -838,7 +838,7 @@ check "строк столько же" test "$(lines "$T/SA/projects/-tmp-sl/$S1
 check "время файла прежнее (claude -r)" test -z "$(find "$T/SA/projects/-tmp-sl/$S1.jsonl" -newer "$T/orig1.jsonl")"
 check "свежая сессия не тронута" test "$(lines "$T/SA/projects/-tmp-sl/$S4.jsonl")" = 1
 check "хранилище перешло на формат 4" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone cat ssk:keycheck' | grep -qx 'format 4'"
-check "в хранилище — оригинал и метка" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -q '$S1.jsonl.xz'"
+check "в хранилище — оригинал и метка" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -q '$S1.jsonl.zst'"
 check "второй раз ничего не облегчается" has SA 'отправлено файлов 0, получено 0' slim run 5
 check "B берёт облегчённую версию" run SB now
 check "B: тот же файл, что на A" cmp "$T/SA/projects/-tmp-sl/$S1.jsonl" "$T/SB/projects/-tmp-sl/$S1.jsonl"
@@ -847,6 +847,11 @@ check "B: второй раз ничего не передаётся" has SB 'о
 check "A: второй раз ничего не передаётся" has SA 'отправлено файлов 0, получено 0' now
 check "original: оригинал из хранилища — байт в байт" sh -c "$(declare -f ss); T='$T' here='$here'; ss SB original $S1 '$T/orig-out' >/dev/null && cmp '$T/orig-out/-tmp-sl/$S1.jsonl' '$T/orig1.jsonl'"
 check "original несуществующей: понятный ответ" has SB 'не облегчалась' original $S4
+check "копия текста без картинок — здесь" test -s "$T/SA/cache/sessync/full/-tmp-sl/$S1.jsonl.zst"
+check "копия текста меньше облегчённой сессии" test "$(size "$T/SA/cache/sessync/full/-tmp-sl/$S1.jsonl.zst")" -lt "$s1"
+check "find --raw находит вырезанное" has SA "$S1" find --raw спрятано-51111111
+check "find без --raw вывод инструментов не ищет" has SA 'Ничего не найдено' find спрятано-51111111
+check "B: копия текста из своего оригинала" has SB "$S1" find --raw спрятано-51111111
 
 echo "== sessync slim: дописанное на другом Mac, открытая сессия, прерванный запуск, forget"
 S5=55555555-5555-4555-8555-555555555555 S6=56666666-6666-4666-8666-666666666666
@@ -854,7 +859,13 @@ S7=57777777-7777-4777-8777-777777777777
 big SA -tmp-sl2 $S5; big SA -tmp-sl2 $S6; big SA -tmp-sl2 $S7
 run SA now >/dev/null; run SB now >/dev/null
 say SB -tmp-sl2 $S5 "дописано на B до того, как A облегчил"
-check "A облегчает, пока B не синхронизировался" has SA 'облегчено' slim run 1
+check "A облегчает, пока B не синхронизировался (без zstd)" sh -c "$(declare -f ss has); T='$T' here='$here'; SESSYNC_NO_ZSTD=1 has SA 'облегчено' slim run 1"
+check "без zstd: оригинал в .xz" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:originals' | grep -q '$S5.jsonl.xz'"
+check "без zstd: копии текста нет" test ! -e "$T/SA/cache/sessync/full/-tmp-sl2/$S5.jsonl.zst"
+check "slim index: копия текста из оригинала .xz" has SA 'Сделано копий текста: 1' slim index
+check "slim index: find --raw находит" has SA "$S5" find --raw спрятано-55555555
+check "slim index второй раз: делать нечего" has SA 'Сделано копий текста: 0' slim index
+check "original из .xz: распаковка и размер" sh -c "$(declare -f ss); T='$T' here='$here'; ss SB original $S5 '$T/orig-out5' >/dev/null && test -s '$T/orig-out5/-tmp-sl2/$S5.jsonl'"
 check "B: облегчённая версия и своя строка поверх" run SB now
 check "B: своя строка на месте" contains "$T/SB/projects/-tmp-sl2/$S5.jsonl" "дописано на B до того"
 run SB now >/dev/null; run SA now >/dev/null
@@ -884,8 +895,9 @@ run SB now >/dev/null
 check "прерванный запуск: A и B сошлись" cmp "$T/SA/projects/-tmp-sl2/$S7.jsonl" "$T/SB/projects/-tmp-sl2/$S7.jsonl"
 check "прерванный запуск: без копий" test ! -e "$T/SA/projects/-tmp-sl2/$S7.jsonl.conflict1"
 check "forget облегчённой" has SA 'Готово' forget $S7 -y
+check "forget: копии текста здесь больше нет" test ! -e "$T/SA/cache/sessync/full/-tmp-sl2/$S7.jsonl.zst"
 check "forget: метки и оригинала больше нет" sh -c "$(declare -f at); T='$T' here='$here'; ! at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -qE '$S7.jsonl(.xz|/0)'"
-check "forget: оригинал — в корзине" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:trash' | grep -q 'originals/.*$S7.jsonl.xz'"
+check "forget: оригинал — в корзине" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:trash' | grep -q 'originals/.*$S7.jsonl.zst'"
 check "оригиналы старше года удаляются" sh -c "$(declare -f at ss); T='$T' here='$here'; at SA 'rclone mkdir ss:originals/2020-01-01; echo x | rclone rcat ss:originals/2020-01-01/x.xz'; rm -f '$T/SA/state/sessync/originals-cleaned'; ss SA now >/dev/null; ! at SA 'rclone lsf ss:originals' | grep -q 2020-01-01"
 check "slim on / off — в настройках" sh -c "$(declare -f ss); T='$T' here='$here'; ss SA slim on 40 >/dev/null && grep -qx SLIM_DAYS=40 '$T/SA/config/sessync/config' && ss SA slim off >/dev/null && grep -qx SLIM_DAYS=0 '$T/SA/config/sessync/config'"
 check "английский: slim -h" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_LANG=en ss SA slim | grep -q 'make old sessions lighter'"

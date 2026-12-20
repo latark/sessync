@@ -8,7 +8,7 @@
 # When: Claude Code hooks at session start and end, plus every 10 minutes while any claude is open.
 # When the last claude closes, the background loop ends by itself.
 set -u
-VERSION=3.2.0
+VERSION=3.2.1
 LOCK_LONG_MIN=180   # a sync running longer — the status line says so
 LOCK_HUNG_MIN=1440  # a lock held longer — taken over even if its holder is alive (hung)
 # Everything sessync creates (downloaded sessions, other Macs' prompts, the log) is owner-only,
@@ -30,7 +30,7 @@ CHECK_TEXT="cc-sync key check v1"   # never changes: every version compares the 
 # follows its storage version even when it got shorter. A newer format stops older versions instead
 # of letting them write the old way (a 2.x version would bring forgotten lines back).
 # 4: sessync slim — old transcripts are replaced by lighter copies (marks slim/<file>/…, originals
-# originals/<date>/<file>.xz). Raised only by a Mac that slims: a 3.x version would take a slimmed
+# originals/<date>/<file>.zst or .xz). Raised only by a Mac that slims: a 3.x version would take a slimmed
 # transcript for a damaged one. A storage nobody slims stays at 3, so older versions go on working
 FORMAT=3
 FORMAT_SLIM=4
@@ -493,6 +493,7 @@ clean_trash() {
 
 # sessync slim: on in the config (SLIM_DAYS), or asked for by hand for this run (slim run / --dry-run)
 SLIM_RUN="" SLIM_DRY="" SLIM_MAX=""
+FULL="${XDG_CACHE_HOME:-$HOME/.cache}/sessync/full"   # text copies of slimmed sessions, for find --raw
 slimming() { [ -n "$SLIM_RUN" ] || { [[ $SLIM_DAYS =~ ^[0-9]+$ ]] && [ "$SLIM_DAYS" -gt 0 ]; }; }
 
 # Once a day: originals of slimmed transcripts older than ORIGINALS_DAYS are deleted
@@ -679,7 +680,7 @@ sync_locked() {
   t0=$(date +%s)
   # Storage format 4: every Mac follows the marks of slimmed transcripts; a Mac that slims also makes them
   if [ "${STORE_FORMAT:-0}" -ge "$FORMAT_SLIM" ] || [ -n "$SLIM_DRY" ]; then
-    slim=(--slim-marks ss:slim --originals ss:originals)
+    slim=(--slim-marks ss:slim --originals ss:originals --full "$FULL")
     if slimming && [ "$mode" = normal ]; then
       local days=$SLIM_DAYS
       [[ $days =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || days=30
@@ -1557,18 +1558,34 @@ EOF
           "$st/run.log" 2>/dev/null | tail -n 40
         report $rc
         exit $rc ;;
+      index)
+        # text copies for find --raw of the sessions slimmed before 3.2.1 or on a Mac without zstd
+        load_env || { say "Storage is not set up: sessync setup" "Хранилище не настроено: sessync setup"; exit 1; }
+        command -v zstd >/dev/null || { say "zstd is needed: brew install zstd" "Нужен zstd: brew install zstd"; exit 1; }
+        say "Downloading the originals of slimmed sessions that have no text copy here…" \
+          "Скачиваю оригиналы облегчённых сессий, у которых здесь нет копии текста…"
+        w="$st/engine/work-index"; mkdir -p "$w"
+        engine original --text "$FULL" --local "$cfg/projects" --marks ss:slim --originals ss:originals \
+          --out "$w" > "$w.list"; rc=$?
+        n=$(wc -l < "$w.list" | tr -d ' '); cat "$w.list"
+        rm -r "$w" "$w.list" 2>/dev/null
+        [ $rc -eq 0 ] || [ $rc -eq 2 ] || { say "Failed (code $rc): sessync log" "Не получилось (код $rc): sessync log"; exit 1; }
+        say "Text copies made: $n ($(du -sh "$FULL" 2>/dev/null | cut -f1) in all)" \
+          "Сделано копий текста: $n (всего $(du -sh "$FULL" 2>/dev/null | cut -f1))" ;;
       ""|-h|--help|status)
         if [ "$UI" = ru ]; then cat <<'TXT'
 sessync slim — облегчить старые сессии. Остаётся вся переписка: ваши сообщения, ответы и размышления
 Claude, какие инструменты с чем вызывались. Укорачивается длинный вывод инструментов (начало и конец
-остаются), картинки заменяются пометкой. Обычно сессия становится в 3–7 раз легче; продолжить её
+остаются), картинки заменяются пометкой. Обычно сессия становится в 2–7 раз легче; продолжить её
 (claude -r) и найти (sessync find) можно как раньше. Оригинал перед заменой сжимается в хранилище,
-проверяется и хранится год (ORIGINALS_DAYS): sessync original ID.
+проверяется и хранится год (ORIGINALS_DAYS): sessync original ID. Вырезанный текст без картинок
+остаётся здесь сжатой копией (2–6 % сессии), по ней ищет sessync find --raw.
 
   sessync slim --dry-run [N]   показать, что было бы облегчено (N самых больших, по умолчанию 20)
   sessync slim run [N]         облегчить N самых больших старых сессий сейчас (проба)
   sessync slim on [ДНЕЙ]       облегчать при синхронизациях сессии, не менявшиеся ДНЕЙ (30)
   sessync slim off             выключить
+  sessync slim index           сделать копии текста для find --raw тем, у кого их здесь нет
 
 Облегчаются только закрытые, синхронизированные сессии, не менявшиеся 30 дн. Хранилище переходит
 на формат 4: обновите sessync на всех Mac, старые версии там остановятся.
@@ -1576,14 +1593,17 @@ TXT
         else cat <<'TXT'
 sessync slim — make old sessions lighter. All of the conversation stays: your messages, Claude's
 answers and thinking, which tools were called with what. Long tool output is shortened (its start
-and end stay), images are replaced by a note. A session usually gets 3–7 times lighter; you can
+and end stay), images are replaced by a note. A session usually gets 2–7 times lighter; you can
 resume it (claude -r) and find it (sessync find) as before. Before the swap the original goes
 compressed to the storage, is checked, and is kept for a year (ORIGINALS_DAYS): sessync original ID.
+The text that was cut, without images, stays here as a compressed copy (2–6 % of the session):
+sessync find --raw searches it.
 
   sessync slim --dry-run [N]   show what would be slimmed (the N biggest, 20 by default)
   sessync slim run [N]         slim the N biggest old sessions now (a trial)
   sessync slim on [DAYS]       slim sessions untouched for DAYS (30) during syncs
   sessync slim off             turn it off
+  sessync slim index           make text copies for find --raw where there are none here
 
 Only closed, synced sessions untouched for 30 days are slimmed. The storage goes to format 4:
 update sessync on all your Macs, older versions stop there.
@@ -1592,7 +1612,7 @@ TXT
         echo
         if [[ $SLIM_DAYS =~ ^[0-9]+$ ]] && [ "$SLIM_DAYS" -gt 0 ]; then say "Now: on, $SLIM_DAYS days" "Сейчас: включено, $SLIM_DAYS дн."
         else say "Now: off" "Сейчас: выключено"; fi ;;
-      *) say "sessync slim [--dry-run N | run N | on DAYS | off]" "sessync slim [--dry-run N | run N | on ДНЕЙ | off]"; exit 1 ;;
+      *) say "sessync slim [--dry-run N | run N | on DAYS | off | index]" "sessync slim [--dry-run N | run N | on ДНЕЙ | off | index]"; exit 1 ;;
     esac ;;
 
   original)
