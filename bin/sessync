@@ -8,7 +8,7 @@
 # When: Claude Code hooks at session start and end, plus every 10 minutes while any claude is open.
 # When the last claude closes, the background loop ends by itself.
 set -u
-VERSION=3.2.1
+VERSION=3.2.2
 LOCK_LONG_MIN=180   # a sync running longer — the status line says so
 LOCK_HUNG_MIN=1440  # a lock held longer — taken over even if its holder is alive (hung)
 # Everything sessync creates (downloaded sessions, other Macs' prompts, the log) is owner-only,
@@ -492,7 +492,8 @@ clean_trash() {
 }
 
 # sessync slim: on in the config (SLIM_DAYS), or asked for by hand for this run (slim run / --dry-run)
-SLIM_RUN="" SLIM_DRY="" SLIM_MAX=""
+SLIM_RUN="" SLIM_DRY="" SLIM_MAX="" SLIM_SKIP=""
+SLIM_SECONDS=120   # automatic slimming starts no new session after this long in one sync
 FULL="${XDG_CACHE_HOME:-$HOME/.cache}/sessync/full"   # text copies of slimmed sessions, for find --raw
 slimming() { [ -n "$SLIM_RUN" ] || { [[ $SLIM_DAYS =~ ^[0-9]+$ ]] && [ "$SLIM_DAYS" -gt 0 ]; }; }
 
@@ -594,6 +595,7 @@ take_lock() {
   local i
   lock_try && return 0
   [ -n "${1:-}" ] || return 1
+  touch "$st/again" 2>/dev/null   # a sync that is slimming stops after its current session
   for i in $(seq 1 240); do
     sleep 0.5
     lock_try && return 0
@@ -639,6 +641,7 @@ sync_all() {
   for i in 1 2 3; do
     sync_once; rc=$?
     [ $rc -eq 0 ] && [ -f "$st/again" ] || break
+    SLIM_SKIP=1   # asked for meanwhile: this one is quick
   done
   return $rc
 }
@@ -681,11 +684,14 @@ sync_locked() {
   # Storage format 4: every Mac follows the marks of slimmed transcripts; a Mac that slims also makes them
   if [ "${STORE_FORMAT:-0}" -ge "$FORMAT_SLIM" ] || [ -n "$SLIM_DRY" ]; then
     slim=(--slim-marks ss:slim --originals ss:originals --full "$FULL")
-    if slimming && [ "$mode" = normal ]; then
+    # Automatic slimming — only in background syncs (the timer, hooks), not when the result is needed now
+    # (sessync by hand, claude -r) nor in a run again for a sync asked for meanwhile; about 2 min a run
+    if slimming && [ "$mode" = normal ] && { [ -n "$SLIM_RUN" ] || { [ -z "${SESSYNC_WAIT_LOCK:-}" ] && [ -z "$SLIM_SKIP" ]; }; }; then
       local days=$SLIM_DAYS
       [[ $days =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || days=30
       slim+=(--slim-days "$days")
       [ -n "$SLIM_MAX" ] && slim+=(--slim-max "$SLIM_MAX")
+      [ -z "$SLIM_RUN" ] && slim+=(--slim-seconds "${SESSYNC_SLIM_SECONDS:-$SLIM_SECONDS}" --slim-yield "${SESSYNC_SLIM_YIELD:-$st/again}")
       [ -n "$SLIM_DRY" ] && slim+=(--slim-dry)
     fi
   fi
@@ -1538,8 +1544,8 @@ EOF
         [[ $d =~ ^[0-9]+$ ]] && [ "$d" -ge 7 ] || { say "Days: a number, 7 or more" "Дней: число, не меньше 7"; exit 1; }
         mkdir -p "$(dirname "$conf")"
         { grep -v '^SLIM_DAYS=' "$conf" 2>/dev/null; echo "SLIM_DAYS=$d"; } > "$conf.tmp" && cat "$conf.tmp" > "$conf"; rm -f "$conf.tmp"
-        say "On: sessions untouched for $d days get slimmed during syncs (up to 20 a run)." \
-          "Включено: сессии, не менявшиеся $d дн., облегчаются при синхронизациях (до 20 за раз)."
+        say "On: sessions untouched for $d days get slimmed a few at a time in background syncs (about 2 min each, never in sessync by hand)." \
+          "Включено: сессии, не менявшиеся $d дн., облегчаются понемногу в фоновых синхронизациях (около 2 минут за раз, ручной sessync не задерживается)."
         say "The storage goes to format $FORMAT_SLIM: update sessync on your other Macs first — older versions stop there." \
           "Хранилище перейдёт на формат $FORMAT_SLIM: сначала обновите sessync на других Mac — старые версии там остановятся." ;;
       off)

@@ -211,7 +211,7 @@ note in between; a picture becomes a short text note. A typical old session gets
 ```bash
 sessync slim --dry-run      # what it would slim and how much it would save — changes nothing
 sessync slim run 5          # slim the 5 biggest old sessions now
-sessync slim on 30          # from now on, slim sessions untouched for 30 days (20 per run at most)
+sessync slim on 30          # from now on, slim sessions untouched for 30 days (a few at a time, in background syncs)
 sessync slim off
 sessync original 3bb6f76a   # the original of a slimmed session, from the storage
 ```
