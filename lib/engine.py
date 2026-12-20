@@ -1340,9 +1340,15 @@ class Engine:
         if not self.a.slim_days or self.a.mode != "normal":
             return
         budget, n_max = self.a.slim_bytes, self.a.slim_max
+        secs, wanted, t0 = self.a.slim_seconds, self.a.slim_yield, time.time()
         done = 0
         for size, key, path, ls, m in self.slim_candidates(forget):
             if done >= n_max or budget <= 0:
+                break
+            # Automatic slimming holds the sync lock: after at least one session it stops when its time
+            # is up or another sync is waiting (the hook of a closing session, claude -r, sessync by hand)
+            if done and ((secs and time.time() - t0 >= secs) or (wanted and os.path.exists(wanted))):
+                log(tx("slimming goes on at the next sync", "облегчение продолжится при следующей синхронизации"))
                 break
             st = self.files[key]
             sid = session_of(key)
@@ -2260,6 +2266,8 @@ def main():
     s.add_argument("--slim-days", type=int, default=0)  # slim transcripts untouched this long (0 — no)
     s.add_argument("--slim-max", type=int, default=20)  # at most this many per run…
     s.add_argument("--slim-bytes", type=int, default=2 << 30)  # …and about this many bytes of originals
+    s.add_argument("--slim-seconds", type=float, default=0)  # start no new one after this long (0 — no limit)
+    s.add_argument("--slim-yield")  # …or once this file exists: another sync is waiting
     s.add_argument("--slim-dry", action="store_true")  # only say what would be slimmed
     s.add_argument("--log")
     k = sub.add_parser("ahead")

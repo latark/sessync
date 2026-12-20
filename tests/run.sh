@@ -902,6 +902,23 @@ check "оригиналы старше года удаляются" sh -c "$(dec
 check "slim on / off — в настройках" sh -c "$(declare -f ss); T='$T' here='$here'; ss SA slim on 40 >/dev/null && grep -qx SLIM_DAYS=40 '$T/SA/config/sessync/config' && ss SA slim off >/dev/null && grep -qx SLIM_DAYS=0 '$T/SA/config/sessync/config'"
 check "английский: slim -h" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_LANG=en ss SA slim | grep -q 'make old sessions lighter'"
 
+echo "== sessync slim on: облегчение в фоновых синхронизациях — понемногу, уступая место"
+big SA -tmp-sl3 $S1; big SA -tmp-sl3 $S2; big SA -tmp-sl3 $S3
+run SA now >/dev/null
+slimmed() { grep -l '\[sessync slim: image' "$T/SA/projects/-tmp-sl3"/*.jsonl 2>/dev/null | wc -l | tr -d ' '; }
+ss SA slim on 30 >/dev/null
+check "ручной sessync не облегчает" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_WAIT_LOCK=1 ss SA now >/dev/null"
+check "ручной sessync: облегчённых 0" test "$(slimmed)" = 0
+check "время вышло: облегчена одна" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_SLIM_SECONDS=0.01 ss SA now >/dev/null"
+check "время вышло: облегчённых 1" test "$(slimmed)" = 1
+check "время вышло: в журнале — продолжится" grep -q 'облегчение продолжится при следующей синхронизации' "$(stf SA run.log)"
+: > "$T/yield"
+check "ждёт другая синхронизация: ещё одна" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_SLIM_YIELD='$T/yield' ss SA now >/dev/null"
+check "ждёт другая синхронизация: облегчённых 2" test "$(slimmed)" = 2
+check "следующая фоновая — остальные" run SA now
+check "фоновая: облегчены все" test "$(slimmed)" = 3
+ss SA slim off >/dev/null
+
 echo "== English"
 en() { SESSYNC_LANG=en ss "$@"; }
 check "английский: итог синхронизации" sh -c "$(declare -f ss en); T='$T' here='$here'; en A now | grep -q 'Done in'"

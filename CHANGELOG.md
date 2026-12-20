@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.2 — 2026-12-20
+
+- `sessync slim on` no longer holds up syncing. Automatic slimming runs only in background syncs (the timer, Claude
+  Code hooks), never in `sessync` by hand or in a sync run again because one was asked for meanwhile. After at least
+  one session it starts no new one once 2 minutes have passed, or as soon as another sync is waiting (a closing
+  session, `claude -r`, `sessync` by hand); that sync then runs right after. The rest is slimmed in the next syncs.
+  Before, one sync could slim up to 20 sessions (2 GB) in a row and hold the lock all that time.
+
 ## 3.2.1 — 2026-12-20
 
 - `sessync slim` is several times faster: on a real storage a 140 MB session took 41 s instead of 7–10 min. The time went to the network, not to slimming: each original was
