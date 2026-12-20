@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.2.0 — 2026-12-20
+
+- `sessync slim` makes old sessions lighter. Long tool output and input keep their first 1200 and last 400
+  characters with a note, pictures become a text note; every line, uuid and the whole conversation stay, so
+  `claude -r` and `sessync find` work as before. A typical old session gets 2–7 times smaller. Off unless turned
+  on: `sessync slim --dry-run` shows what it would do, `slim run [N]` slims the N biggest sessions untouched for
+  30 days, `slim on [DAYS]` does it during syncs (20 per run at most), `slim off`.
+- Before a session is slimmed, its original goes to the storage (`originals/<date>/`, xz) and is read back and
+  compared; the slimmed file is checked against it. The local file is replaced only if unchanged and not open,
+  and keeps its time. Originals stay a year (`ORIGINALS_DAYS`), slimmed versions for good. `sessync original <id>`
+  downloads one. `sessync forget` takes the original away too (to the trash, or at once with `--now`).
+- Other Macs take a slimmed session with their next sync and keep the lines they appended to it meanwhile; a
+  session open there waits until it closes.
+- Storage format 4, written only by a Mac that slims: install 3.2 on all your Macs before turning slimming on —
+  3.1 stops on format 4. A storage where nobody slims stays at format 3.
+
 ## 3.1.3 — 2026-11-22
 
 - A file rewritten whole while a sync runs (a subagent's `.meta.json` that Claude Code rewrites as the subagent

@@ -8,7 +8,7 @@
 # When: Claude Code hooks at session start and end, plus every 10 minutes while any claude is open.
 # When the last claude closes, the background loop ends by itself.
 set -u
-VERSION=3.1.3
+VERSION=3.2.0
 LOCK_LONG_MIN=180   # a sync running longer — the status line says so
 LOCK_HUNG_MIN=1440  # a lock held longer — taken over even if its holder is alive (hung)
 # Everything sessync creates (downloaded sessions, other Macs' prompts, the log) is owner-only,
@@ -28,20 +28,24 @@ CHECK_TEXT="cc-sync key check v1"   # never changes: every version compares the 
 # Storage format — second line of the check file. 2: transcripts are a base plus appended tails.
 # 3: sessync forget — marks of forgotten sessions (forgotten/<id>), and another Mac's prompt history
 # follows its storage version even when it got shorter. A newer format stops older versions instead
-# of letting them write the old way (a 2.x version would bring forgotten lines back)
+# of letting them write the old way (a 2.x version would bring forgotten lines back).
+# 4: sessync slim — old transcripts are replaced by lighter copies (marks slim/<file>/…, originals
+# originals/<date>/<file>.xz). Raised only by a Mac that slims: a 3.x version would take a slimmed
+# transcript for a damaged one. A storage nobody slims stays at 3, so older versions go on working
 FORMAT=3
+FORMAT_SLIM=4
 # Hooks and the loop start without a profile; /usr/sbin — scutil and ioreg for host_id: without them
 # this Mac's history file would get a second name
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
 PY=${SESSYNC_PYTHON:-python3}   # python 3.9 or newer; the tests also run /usr/bin/python3
 
 STORAGE="" PROVIDER=Other ENDPOINT="" REGION="" BUCKET="" REMOTE="" INTERVAL=600
-KEYCHAIN_SERVICE=sessync TRASH_DAYS=30 UI_LANG="" RESUME_CHECK=on""
+KEYCHAIN_SERVICE=sessync TRASH_DAYS=30 UI_LANG="" RESUME_CHECK=on SLIM_DAYS=0 ORIGINALS_DAYS=365
 if [ -f "$conf" ]; then
   while IFS='=' read -r k v; do
     v=${v%\"}; v=${v#\"}
     case "$k" in
-      STORAGE|PROVIDER|ENDPOINT|REGION|BUCKET|REMOTE|INTERVAL|KEYCHAIN_SERVICE|TRASH_DAYS|RESUME_CHECK) printf -v "$k" '%s' "$v" ;;
+      STORAGE|PROVIDER|ENDPOINT|REGION|BUCKET|REMOTE|INTERVAL|KEYCHAIN_SERVICE|TRASH_DAYS|RESUME_CHECK|SLIM_DAYS|ORIGINALS_DAYS) printf -v "$k" '%s' "$v" ;;
       LANGUAGE) UI_LANG=$v ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$conf")
@@ -181,8 +185,10 @@ enc() { printf '%s' "${1%/}" | sed 's/[^A-Za-z0-9]/-/g'; }
 # The format: newer than this version — don't touch; older — raise to FORMAT before any write, so
 # old versions on other Macs stop. The home folder of the first Mac is the storage's own: project
 # folders of Macs with another user name (another home) are renamed on the way in and out
+STORE_FORMAT=""   # the storage's format, read by check_key
 check_key() {
-  local c f h
+  local c f h want=$FORMAT
+  slimming && [ -z "$SLIM_DRY" ] && want=$FORMAT_SLIM   # a dry run only reads
   if rclone lsf "$R/v1-check/" 2>/dev/null | grep -q .; then
     c=$(rclone cat ssk:keycheck 2>/dev/null)
     if [ "${c%%$'\n'*}" != "$CHECK_TEXT" ]; then
@@ -193,17 +199,20 @@ check_key() {
     f=$(printf '%s\n' "$c" | sed -n 's/^format \([0-9][0-9]*\)$/\1/p')
     f=${f:-1}
     h=$(printf '%s\n' "$c" | sed -n 's/^home \(\/.*\)$/\1/p' | head -1)
-    if [ "$f" -gt "$FORMAT" ]; then
+    if [ "$f" -gt "$FORMAT_SLIM" ]; then
       set_error "$(t "the storage is in a newer format than this version — update sessync" \
         "хранилище в формате новее этой версии — обновите sessync")"
       return 1
     fi
-    if [ "$f" -lt "$FORMAT" ] || [ -z "$h" ]; then
+    if [ "$f" -lt "$want" ] || [ -z "$h" ]; then
       h=${h:-${HOME%/}}
-      printf '%s\nformat %s\nhome %s\n' "$CHECK_TEXT" "$FORMAT" "$h" | rclone rcat ssk:keycheck 2>>"$logf" \
+      [ "$f" -gt "$want" ] && want=$f
+      printf '%s\nformat %s\nhome %s\n' "$CHECK_TEXT" "$want" "$h" | rclone rcat ssk:keycheck 2>>"$logf" \
         || { set_error "$(t "could not write to the storage" "не удалось записать в хранилище")"; return 1; }
-      log "$(t "storage format $f → $FORMAT, home $h" "формат хранилища $f → $FORMAT, домашняя папка $h")"
+      log "$(t "storage format $f → $want, home $h" "формат хранилища $f → $want, домашняя папка $h")"
+      f=$want
     fi
+    STORE_FORMAT=$f
   else
     # a folder on an rclone remote (gdrive:sessync) may not exist yet; a bucket is created by the user
     [ "$STORAGE" = rclone ] && rclone mkdir "$R" 2>/dev/null
@@ -221,6 +230,7 @@ check_key() {
     printf '%s\nformat %s\nhome %s\n' "$CHECK_TEXT" "$FORMAT" "$h" | rclone rcat ssk:keycheck 2>>"$logf" \
       || { set_error "$(t "could not write to the storage" "не удалось записать в хранилище")"; return 1; }
     log "$(t "empty storage — check file written" "хранилище пустое — записан контрольный файл пароля")"
+    STORE_FORMAT=$FORMAT
   fi
   HOME_CANON=$h
   printf '%s\n' "$h" > "$st/home"   # for find and restore, which work offline
@@ -481,6 +491,28 @@ clean_trash() {
   today > "$st/trash-cleaned"
 }
 
+# sessync slim: on in the config (SLIM_DAYS), or asked for by hand for this run (slim run / --dry-run)
+SLIM_RUN="" SLIM_DRY="" SLIM_MAX=""
+slimming() { [ -n "$SLIM_RUN" ] || { [[ $SLIM_DAYS =~ ^[0-9]+$ ]] && [ "$SLIM_DAYS" -gt 0 ]; }; }
+
+# Once a day: originals of slimmed transcripts older than ORIGINALS_DAYS are deleted
+clean_originals() {
+  local cutoff d
+  [ "${STORE_FORMAT:-0}" -ge "$FORMAT_SLIM" ] || return 0
+  [ "$(cat "$st/originals-cleaned" 2>/dev/null)" = "$(today)" ] && return 0
+  [[ $ORIGINALS_DAYS =~ ^[0-9]+$ ]] && [ "$ORIGINALS_DAYS" -ge 30 ] || ORIGINALS_DAYS=365
+  cutoff=$("$PY" -I -c 'import datetime,sys; print(datetime.date.fromisoformat(sys.argv[1]) - datetime.timedelta(days=int(sys.argv[2])))' \
+    "$(today)" "$ORIGINALS_DAYS") || return 1
+  rclone lsf --dirs-only ss:originals 2>/dev/null | tr -d '/' | while IFS= read -r d; do
+    if [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ $d < $cutoff ]]; then
+      rclone purge "ss:originals/$d" 2>>"$st/run.log" \
+        && log "$(t "originals of slimmed sessions: deleted $d (older than $ORIGINALS_DAYS days)" \
+          "оригиналы облегчённых сессий: удалено за $d (старше $ORIGINALS_DAYS дн.)")"
+    fi
+  done
+  today > "$st/originals-cleaned"
+}
+
 # sessync forget. Asked for with a mark, $st/forget/<id> ("now" in it — for good at once). The sync
 # run that finds the session closed puts a mark into the storage (forgotten/<id>), deletes its files
 # here and moves its objects in the storage to the trash (the engine); every other Mac deletes its
@@ -620,7 +652,7 @@ sync_locked() {
   check_key || return 1
   # Storages have no folders, so this does nothing there; the local "storage" of the tests needs them
   local d
-  for d in projects history seg/projects seg/history trash forgotten; do rclone mkdir "ss:$d" 2>/dev/null; done
+  for d in projects history seg/projects seg/history trash forgotten slim originals; do rclone mkdir "ss:$d" 2>/dev/null; done
   HOST=$(host_id)
 
   # Keep the log small: the last ~5 MB
@@ -643,8 +675,19 @@ sync_locked() {
   : > "$st/forgot-run"
   # SESSYNC_OPEN_SID — the session claude -r has just opened (it may not be registered yet);
   # SESSYNC_CLOSING_SID — the one whose claude is exiting: wait for it, then its file is free
-  local t0 open=()
+  local t0 open=() slim=()
   t0=$(date +%s)
+  # Storage format 4: every Mac follows the marks of slimmed transcripts; a Mac that slims also makes them
+  if [ "${STORE_FORMAT:-0}" -ge "$FORMAT_SLIM" ] || [ -n "$SLIM_DRY" ]; then
+    slim=(--slim-marks ss:slim --originals ss:originals)
+    if slimming && [ "$mode" = normal ]; then
+      local days=$SLIM_DAYS
+      [[ $days =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || days=30
+      slim+=(--slim-days "$days")
+      [ -n "$SLIM_MAX" ] && slim+=(--slim-max "$SLIM_MAX")
+      [ -n "$SLIM_DRY" ] && slim+=(--slim-dry)
+    fi
+  fi
   [ -n "${SESSYNC_OPEN_SID:-}" ] && open+=(--open "$SESSYNC_OPEN_SID")
   [ -n "${SESSYNC_CLOSING_SID:-}" ] && open+=(--wait-closed "$SESSYNC_CLOSING_SID")
   res=$(engine sync projects "$cfg/projects" ss:projects ss:seg/projects "$st/engine/projects.json" \
@@ -652,7 +695,7 @@ sync_locked() {
     --trash "ss:trash/$(today)" --sessions "$cfg/sessions" --deleted-out "$st/deleted.txt" \
     --held-out "$st/held" --forks-out "$st/forks-run" --own-open "$st/open" ${open[@]+"${open[@]}"} \
     --forget "$st/forget" --tombs ss:forgotten --forgot-out "$st/forgot-run" --forgotten-out "$st/forgotten-all" \
-    ${map[@]+"${map[@]}"} --log "$st/run.log" 2>>"$st/run.log"); rc=$?
+    ${map[@]+"${map[@]}"} ${slim[@]+"${slim[@]}"} --log "$st/run.log" 2>>"$st/run.log"); rc=$?
   local up=0 down=0 bup=0 bdown=0 hist_ok=1
   [ $rc -eq 0 ] && read -r up down bup bdown <<<"$res"
   [ $rc -eq 0 ] && forget_settle
@@ -693,6 +736,7 @@ sync_locked() {
   [ -n "$hist_ok" ] || { set_error "$(t "prompt history not synced — sessync log" "история промптов не синхронизирована — sessync log")"; return 1; }
   rm -f "$st/error" "$st/deletes-stop"
   clean_trash || log "$(t "trash: cleanup failed, will retry tomorrow" "корзина: очистка не удалась, повторю завтра")"
+  clean_originals || log "$(t "originals: cleanup failed, will retry tomorrow" "оригиналы: очистка не удалась, повторю завтра")"
   # Contract with status lines: time, epoch, sent, received, seconds, kind.
   # Only the last field may be empty (read with IFS=tab merges empty fields)
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$(date +%s)" "$up" "$down" "$secs" \
@@ -867,6 +911,9 @@ sessync — сессии Claude Code на всех ваших Mac, через в
                        в течение 30 дн. её можно вернуть (restore), --now удаляет сразу насовсем;
                        ! sessync forget внутри сессии удаляет её саму после выхода
   sessync deletes      если синхронизация остановилась из-за массового удаления: --undo / --apply
+  sessync slim         облегчить старые сессии: текст переписки остаётся, объёмный вывод инструментов
+                       и картинки — нет; оригинал хранится год (sessync slim -h)
+  sessync original ID  достать оригинал облегчённой сессии из хранилища
   sessync setup        хранилище, ключи и пароль шифрования (в своём терминале)
   sessync export       по шагам сохранить ключи и пароль в «Пароли» — для других Mac
   sessync hooks install | remove   хуки Claude Code в ~/.claude/settings.json
@@ -888,6 +935,9 @@ sessync — Claude Code sessions on all your Macs, through storage you own, encr
                        restore can bring it back within 30 days, --now deletes it for good at once;
                        ! sessync forget inside a session deletes it once you leave it
   sessync deletes      sync stopped because of a mass deletion: --undo / --apply
+  sessync slim         make old sessions lighter: the conversation stays, bulky tool output and images
+                       go; the original is kept for a year (sessync slim -h)
+  sessync original ID  get the original of a slimmed session from the storage
   sessync setup        storage, keys and the encryption password (in your own terminal)
   sessync export       save keys and password to the Passwords app, step by step — for other Macs
   sessync hooks install | remove   Claude Code hooks in ~/.claude/settings.json
@@ -1479,6 +1529,80 @@ EOF
     echo
     say "Done, the clipboard is clear. On another Mac: sessync setup — and paste the values from this entry." \
       "Готово, буфер обмена очищен. На другом Mac: sessync setup — и вставляйте значения из этой записи." ;;
+
+  slim)
+    case "${2:-}" in
+      on)
+        d=${3:-30}
+        [[ $d =~ ^[0-9]+$ ]] && [ "$d" -ge 7 ] || { say "Days: a number, 7 or more" "Дней: число, не меньше 7"; exit 1; }
+        mkdir -p "$(dirname "$conf")"
+        { grep -v '^SLIM_DAYS=' "$conf" 2>/dev/null; echo "SLIM_DAYS=$d"; } > "$conf.tmp" && cat "$conf.tmp" > "$conf"; rm -f "$conf.tmp"
+        say "On: sessions untouched for $d days get slimmed during syncs (up to 20 a run)." \
+          "Включено: сессии, не менявшиеся $d дн., облегчаются при синхронизациях (до 20 за раз)."
+        say "The storage goes to format $FORMAT_SLIM: update sessync on your other Macs first — older versions stop there." \
+          "Хранилище перейдёт на формат $FORMAT_SLIM: сначала обновите sessync на других Mac — старые версии там остановятся." ;;
+      off)
+        { grep -v '^SLIM_DAYS=' "$conf" 2>/dev/null; echo "SLIM_DAYS=0"; } > "$conf.tmp" && cat "$conf.tmp" > "$conf"; rm -f "$conf.tmp"
+        say "Off: no more sessions get slimmed here (the slimmed ones stay light, originals are kept)." \
+          "Выключено: здесь больше ничего не облегчается (облегчённые остаются, оригиналы хранятся)." ;;
+      run|--dry-run)
+        n=${3:-20}
+        [[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] || { say "How many: a number" "Сколько: число"; exit 1; }
+        SLIM_RUN=1 SLIM_MAX=$n
+        [ "$2" = --dry-run ] && SLIM_DRY=1
+        export SESSYNC_WAIT_LOCK=1
+        if [ -f "$st/off" ]; then say "Automatic sync is off: sessync on" "Автосинхронизация выключена: sessync on"; exit 1; fi
+        sync_once; rc=$?
+        grep -E 'slimmed|облегчена|облегчил бы|would slim|экономия|saved|not slimmed|не облегчена|light version|облегчённая' \
+          "$st/run.log" 2>/dev/null | tail -n 40
+        report $rc
+        exit $rc ;;
+      ""|-h|--help|status)
+        if [ "$UI" = ru ]; then cat <<'TXT'
+sessync slim — облегчить старые сессии. Остаётся вся переписка: ваши сообщения, ответы и размышления
+Claude, какие инструменты с чем вызывались. Укорачивается длинный вывод инструментов (начало и конец
+остаются), картинки заменяются пометкой. Обычно сессия становится в 3–7 раз легче; продолжить её
+(claude -r) и найти (sessync find) можно как раньше. Оригинал перед заменой сжимается в хранилище,
+проверяется и хранится год (ORIGINALS_DAYS): sessync original ID.
+
+  sessync slim --dry-run [N]   показать, что было бы облегчено (N самых больших, по умолчанию 20)
+  sessync slim run [N]         облегчить N самых больших старых сессий сейчас (проба)
+  sessync slim on [ДНЕЙ]       облегчать при синхронизациях сессии, не менявшиеся ДНЕЙ (30)
+  sessync slim off             выключить
+
+Облегчаются только закрытые, синхронизированные сессии, не менявшиеся 30 дн. Хранилище переходит
+на формат 4: обновите sessync на всех Mac, старые версии там остановятся.
+TXT
+        else cat <<'TXT'
+sessync slim — make old sessions lighter. All of the conversation stays: your messages, Claude's
+answers and thinking, which tools were called with what. Long tool output is shortened (its start
+and end stay), images are replaced by a note. A session usually gets 3–7 times lighter; you can
+resume it (claude -r) and find it (sessync find) as before. Before the swap the original goes
+compressed to the storage, is checked, and is kept for a year (ORIGINALS_DAYS): sessync original ID.
+
+  sessync slim --dry-run [N]   show what would be slimmed (the N biggest, 20 by default)
+  sessync slim run [N]         slim the N biggest old sessions now (a trial)
+  sessync slim on [DAYS]       slim sessions untouched for DAYS (30) during syncs
+  sessync slim off             turn it off
+
+Only closed, synced sessions untouched for 30 days are slimmed. The storage goes to format 4:
+update sessync on all your Macs, older versions stop there.
+TXT
+        fi
+        echo
+        if [[ $SLIM_DAYS =~ ^[0-9]+$ ]] && [ "$SLIM_DAYS" -gt 0 ]; then say "Now: on, $SLIM_DAYS days" "Сейчас: включено, $SLIM_DAYS дн."
+        else say "Now: off" "Сейчас: выключено"; fi ;;
+      *) say "sessync slim [--dry-run N | run N | on DAYS | off]" "sessync slim [--dry-run N | run N | on ДНЕЙ | off]"; exit 1 ;;
+    esac ;;
+
+  original)
+    [[ ${2:-} =~ $UUID_RE ]] || { say "Which session: sessync original <session id>" "Какую сессию: sessync original <id сессии>"; exit 1; }
+    load_env || { say "Storage is not set up: sessync setup" "Хранилище не настроено: sessync setup"; exit 1; }
+    out="${3:-$PWD/sessync-original-$2}"
+    engine original "$2" --marks ss:slim --originals ss:originals --out "$out"; rc=$?
+    if [ $rc -eq 2 ]; then say "This session was not slimmed, or its original is gone (kept $ORIGINALS_DAYS days)" \
+      "Эта сессия не облегчалась, или её оригинала уже нет (хранится $ORIGINALS_DAYS дн.)"; fi
+    exit $rc ;;
 
   version|--version) echo "sessync $VERSION" ;;
   -h|--help|help) usage ;;

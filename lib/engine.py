@@ -54,6 +54,18 @@ Prompt history (--own KEY, this Mac's file): each Mac writes only its own file, 
 only received, and their storage version replaces the copy here — also a shorter one, when sessync
 forget took lines out of it on its Mac. This Mac's own file, rewritten here, goes whole.
 
+Slimming (sessync slim, storage format 4): a transcript untouched for --slim-days, settled with the
+storage and closed, gets a lighter copy (lib/slim.py: the conversation stays, bulky tool output and
+images go). This is the one rewrite of a transcript, done like a snapshot in a replicated log (Raft's
+InstallSnapshot): first the original goes compressed to --originals/<date>/<file>.xz and is read back
+and compared, then a mark --slim-marks/<file>/<L0>-<sig0>-<L1>-<sig1>-<date> (the original's end and
+signature, the light version's), then the light version becomes the base (the tails go), and last
+the file here is replaced — if it hasn't changed meanwhile. Any Mac (this one after an interrupted
+run too) whose file still is the original at L0 takes the light version once the storage holds it,
+and keeps its own lines written after L0 on top of it; while the session is open there it waits.
+A file that is not the original at L0 goes the usual way. Originals older than a year are deleted
+by sessync; sessync original <id> brings one back.
+
 --map=REMOTE:LOCAL: on a Mac with another user name, project folders (the first path component,
 named after the absolute path by Claude Code) under the storage's home prefix REMOTE are LOCAL here.
 
@@ -65,6 +77,7 @@ named after the absolute path by Claude Code) under the storage's home prefix RE
   engine.py describe ID --projects DIR       sessync forget: which session that is
   engine.py forget-local SESSION --config DIR …   sessync forget: everything of it on this Mac
   engine.py put-prompts FILE… --config DIR …      sessync restore: its prompts back
+  engine.py original SESSION --marks R --originals R --out DIR   sessync original: a slimmed one's originals
 
 sync prints "sent received bytes-sent bytes-received"; exit code 3 — stopped because of deletions,
 1 — error. Log messages are in English, or Russian with SESSYNC_LANG=ru.
@@ -74,6 +87,7 @@ import errno
 import filecmp
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
@@ -85,6 +99,9 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: lib/ is not on the path
+import slim as slimmer  # noqa: E402
+
 W = 4096                                             # signature window: the last 4 KB before a point
 QUIET = int(os.environ.get("SESSYNC_QUIET", 3600))   # a session "went quiet" — may be folded
 MAX_L0 = int(os.environ.get("SESSYNC_MAX_L0", 48))   # more level-0 tails — fold right away
@@ -95,6 +112,9 @@ SEG_RE = re.compile(r"^(\d{16})-(\d{16})-([01])-([0-9a-f]{12})-(.+)$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 FORK_NS = uuid.UUID("5e55c0de-b4a7-4c1e-9d2f-0f0f5e55c0de")   # branch ids: uuid5 in this namespace
 SERVICE = ("<command-name>", "<command-message>", "<command-args>", "<local-command-")
+MARK_RE = re.compile(r"^(\d{16})-([0-9a-f]{32})-(\d{16})-([0-9a-f]{32})-(\d{4}-\d\d-\d\d)$")
+SLIM_MIN = 256 * 1024     # smaller transcripts are not worth slimming
+SLIM_GAIN = 0.8           # slimmed only if the light version is at most this part of the original
 LOG = None
 
 
@@ -541,6 +561,9 @@ class Engine:
         self.held, self.forks = {}, []   # open sessions waiting for another Mac's lines; new branches
         self.tombs, self.forgot, self.forget_here, self.forget_there = set(), [], [], []   # sessync forget
         self.now = set()
+        self.forget_slim = []
+        self.marks = {}                     # slimmed transcripts: key → (L0, sig0, L1, sig1, date, name)
+        self.slimmed, self.slim_saved = 0, 0
 
     def save(self):
         tmp = self.a.state + ".sessync.tmp"
@@ -978,6 +1001,7 @@ class Engine:
         opened = self.opened = self.open_now() | set(self.a.open)
         known = len(self.files)
         forget = self.forget_marks(opened)
+        self.marks = self.slim_marks()
 
         for key in sorted(set(loc) | set(rem) | set(self.files)):
             st, l, rf = self.files.get(key), loc.get(key), rem.get(key)
@@ -991,6 +1015,8 @@ class Engine:
                 self.insync.add(key)
                 continue
             kind = kind_of(key)
+            if kind == "log" and key in self.marks and self.slim_apply(key, st, l, rf):
+                continue
             if kind == "log":
                 self.plan_log(key, st, l, rf, opened)
             else:
@@ -1033,6 +1059,7 @@ class Engine:
                     self.pending.append(["s", f"{key}/{s.name}"])
         self.save()
         self.flush_pending()
+        self.do_slim(forget)
         for sid, kind in self.forgot:
             if kind == "mark":
                 log(tx("forgotten: ", "сессия забыта: ") + sid + tx(" — in the trash until it is cleaned (sessync restore)",
@@ -1082,6 +1109,8 @@ class Engine:
         or at once, asked for "now" here. Never sent, never received."""
         if l is not None:
             self.forget_here.append(key)
+        if key in self.marks:
+            self.forget_slim.append(key)
         if rf is not None and sid in self.now:
             if rf.base is not None:
                 self.pending.append(["b", key])
@@ -1112,6 +1141,15 @@ class Engine:
                 except OSError:
                     break
                 d = os.path.dirname(d)
+        for key in self.forget_slim:
+            # its original: to the trash (not "now"), then out of the storage; then the mark
+            L0, _, _, _, date, name = self.marks[key]
+            orig = f"{self.a.originals}/{date}/{key}.xz"
+            if sid_of(key) not in self.now and self.a.trash:
+                subprocess.run(["rclone", "copyto", orig, f"{self.a.trash}/originals/{date}/{key}.xz"],
+                               capture_output=True)  # an original older than a year is gone already
+            subprocess.run(["rclone", "deletefile", orig], capture_output=True)
+            rclone("deletefile", f"{self.a.slim_marks}/{key}/{name}")
         now = [sid for sid, kind in self.forgot if kind == "now"]
         if now and self.a.trash:
             # "now": its copies in the trash of every day go too — the base, the tails, the session's
@@ -1120,13 +1158,226 @@ class Engine:
             for sid in now:
                 inc += ["--include", f"/*/projects/*/{sid}.*", "--include", f"/*/projects/*/{sid}/**",
                         "--include", f"/*/seg/projects/*/{sid}.*/**", "--include", f"/*/seg/projects/*/{sid}/**",
-                        "--include", f"/*/history/{sid}/**"]
+                        "--include", f"/*/history/{sid}/**",
+                        "--include", f"/*/originals/*/*/{sid}.*", "--include", f"/*/originals/*/*/{sid}/**"]
             rclone("delete", self.a.trash.rsplit("/", 1)[0], *inc, "--fast-list")
         if n or now:
             self.save()
         if n:
             log(tx("forgotten sessions (sessync forget), deleted here: ",
                    "забытые сессии (sessync forget), удалено здесь: ") + str(n) + tx(" files", " файлов"))
+
+    # ---- slimming (sessync slim) ---------------------------------------------------------------
+    def slim_marks(self):
+        if not self.a.slim_marks:
+            return {}
+        marks = {}
+        for it in listing(self.a.slim_marks):
+            key, _, name = it["Path"].rpartition("/")
+            m = MARK_RE.match(name)
+            if key and m and not unsafe(key) and kind_of(key) == "log":
+                old = marks.get(key)
+                if old is None or name > old[5]:  # more than one (shouldn't be): every Mac takes the same
+                    marks[key] = (int(m[1]), m[2], int(m[3]), m[4], m[5], name)
+        return marks
+
+    def remote_has(self, key, rf, end, sig):
+        """The storage's file has the 4 KB with this signature (its first 32 characters) before end."""
+        if rf is None or rf.base is None or rf.L < end:
+            return False
+        for x in rf.chain:
+            if x.end == end and not x.h.startswith(sig[:12]):
+                return False
+        return sha(self.read_range(key, rf, max(0, end - W), end)).startswith(sig)
+
+    def slim_apply(self, key, st, l, rf):
+        """A slimmed transcript. True — decided here (taken from the storage or held), False — the
+        usual way: already the light version here, not here at all, or not the original either."""
+        L0, sig0, L1, sig1, _, name = self.marks[key]
+        if l is None or rf is None or rf.base is None or (st is not None and st.get("slim") == name):
+            return False
+        path = self.path_of(key)
+        if l.size >= L1 and (file_sig(path, L1) or "").startswith(sig1):
+            if st is not None:
+                st["slim"] = name
+            return False
+        if l.size < L0 or not (file_sig(path, L0) or "").startswith(sig0):
+            return False
+        if not self.remote_has(key, rf, L1, sig1):
+            return False  # its Mac hasn't put the light version into the storage yet
+        if session_of(key) in self.opened:
+            self.hold(key, rf, L0)
+            return True
+        self.get(key, rf, 0, "slim", (L0, L1, name, l))
+        return True
+
+    def slim_take(self, key, path, rf, extra, delta):
+        """The storage's light version takes the original's place here; lines written here after the
+        original's end stay on top of it (and go out as a tail next time)."""
+        L0, L1, name, l = extra
+        st0 = os.lstat(path)
+        if (st0.st_size, st0.st_mtime_ns) != (l.size, l.mtime) or session_of(key) in self.open_now():
+            log(f"{key}: " + tx("changed during the sync — will take the light version next time",
+                               "изменился во время синхронизации — облегчённую версию возьму в следующий раз"))
+            return False
+        end = complete_end(path, l.size, L0)
+        tmp = path + ".sessync.tmp"
+        clone_prefix(delta, tmp, rf.L)
+        if end > L0 and rf.L > L1:
+            # continued here and in the storage both: the storage's version keeps the name, this one a copy
+            copy = self.conflict_name(path)
+            clone_prefix(path, copy, l.size)
+            log(f"{key}: " + tx("slimmed on another Mac and continued on both — this version saved as ",
+                               "облегчена на другом Mac и продолжена на обоих — эта версия сохранена как ")
+                + os.path.basename(copy))
+        elif end > L0:
+            with open(tmp, "ab") as o, open(path, "rb") as f:
+                f.seek(L0)
+                o.write(f.read(end - L0))
+        else:
+            os.utime(tmp, ns=(st0.st_atime_ns, st0.st_mtime_ns))  # the session keeps its time in claude -r
+        os.replace(tmp, path)
+        s = rf.L
+        after = os.stat(path)
+        self.files[key] = self.logstate(s, file_sig(path, s), after.st_size if after.st_size == s else -1,
+                                        after.st_mtime_ns, [rf.base[0], rf.base[1]] if s == rf.base[0] else None)
+        self.files[key]["slim"] = name
+        log(f"{key}: " + tx("took the light version (sessync slim): ", "взята облегчённая версия (sessync slim): ")
+            + f"{kb(l.size)} → {kb(after.st_size)}")
+        return True
+
+    def slim_candidates(self, forget):
+        days = self.a.slim_days
+        out = []
+        for key in self.insync:
+            st, rf = self.files.get(key), self.rem.get(key)
+            sid = session_of(key)
+            if kind_of(key) != "log" or not st or "s" not in st or not rf or rf.base is None \
+                    or not sid or not UUID_RE.match(sid) or sid in self.opened or sid in forget:
+                continue
+            m, tag = self.marks.get(key), st.get("slim")
+            if m is not None:
+                if tag == m[5] or m[0] != st["s"]:
+                    continue  # done, or this file is no longer the original
+                # else a run was interrupted after the mark: finished below with the same light version
+            elif tag:
+                continue  # not worth it, or slimmed once and its mark is gone (sessync forget, restore)
+            path = self.path_of(key)
+            try:
+                ls = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(ls.st_mode) or ls.st_size != st["s"] or ls.st_size < SLIM_MIN \
+                    or time.time() - ls.st_mtime < days * 86400 or rf.L != st["s"]:
+                continue
+            out.append((ls.st_size, key, path, ls, m))
+        out.sort(key=lambda x: (-x[0], x[1]))
+        return out
+
+    def upload_original(self, key, path, end, date):
+        """The original, compressed, into the storage — and read back and compared before anything else."""
+        xz = os.path.join(self.work, "orig", key + ".xz")
+        os.makedirs(os.path.dirname(xz), exist_ok=True)
+        h = hashlib.sha256()
+        c = lzma.LZMACompressor(preset=3)
+        with open(path, "rb") as f, open(xz, "wb") as o:
+            left = end
+            while left > 0:
+                chunk = f.read(min(left, 1 << 20))
+                if not chunk:
+                    raise Fail(tx("the file got shorter during the sync: ", "файл стал короче во время синхронизации: ") + path)
+                left -= len(chunk)
+                h.update(chunk)
+                o.write(c.compress(chunk))
+            o.write(c.flush())
+        dst = f"{self.a.originals}/{date}/{key}.xz"
+        rclone("copyto", xz, dst)
+        back = os.path.join(self.work, "orig-back")
+        rclone("copyto", dst, back)
+        h2, d = hashlib.sha256(), lzma.LZMADecompressor()
+        with open(back, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h2.update(d.decompress(chunk))
+        os.remove(back)
+        os.remove(xz)
+        if h2.digest() != h.digest():
+            raise Fail(tx("the original read back from the storage differs: ", "оригинал, прочитанный из хранилища, отличается: ") + key)
+
+    def do_slim(self, forget):
+        if not self.a.slim_days or self.a.mode != "normal":
+            return
+        budget, n_max = self.a.slim_bytes, self.a.slim_max
+        done = 0
+        for size, key, path, ls, m in self.slim_candidates(forget):
+            if done >= n_max or budget <= 0:
+                break
+            st = self.files[key]
+            sid = session_of(key)
+            L0 = st["s"]
+            out = os.path.join(self.work, "slim", key)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            L1 = slimmer.slim_file(path, out, L0, sid)
+            if L1 > L0 * SLIM_GAIN:
+                st["slim"] = f"skip{slimmer.VERSION}"
+                os.remove(out)
+                continue
+            err = slimmer.check(path, out, L0)
+            if err:
+                st["slim"] = f"skip{slimmer.VERSION}"
+                log(f"{key}: " + tx("not slimmed, the check failed: ", "не облегчена, проверка не прошла: ") + err)
+                os.remove(out)
+                continue
+            sig0, sig1 = file_sig(path, L0), file_sig(out, L1)
+            done += 1
+            budget -= L0
+            if self.a.slim_dry:
+                log(f"{key}: " + tx("would slim ", "облегчил бы ") + f"{kb(L0)} → {kb(L1)}")
+                self.slimmed += 1
+                self.slim_saved += L0 - L1
+                os.remove(out)
+                continue
+            date = datetime.now().date().isoformat()
+            name = f"{L0:016d}-{sig0[:32]}-{L1:016d}-{sig1[:32]}-{date}"
+            if m is not None:  # an interrupted run: the same light version, the mark is there
+                if (m[0], m[1], m[2], m[3]) != (L0, sig0[:32], L1, sig1[:32]):
+                    log(f"{key}: " + tx("slimmed differently before — left as it is", "раньше облегчена иначе — оставляю как есть"))
+                    continue
+                date, name = m[4], m[5]
+            # 1. the original, read back and compared; 2. the mark; 3. the light version as the base
+            self.upload_original(key, path, L0, date)
+            if m is None:
+                mk = os.path.join(self.work, "mark", key, name)
+                os.makedirs(os.path.dirname(mk), exist_ok=True)
+                open(mk, "wb").close()
+                rclone("copyto", mk, f"{self.a.slim_marks}/{key}/{name}")
+                self.marks[key] = (L0, sig0[:32], L1, sig1[:32], date, name)
+            drop = self.chain_drop(key, self.rem[key])
+            base = os.path.join(self.work, "out-slim", key)
+            clone_prefix(out, base, L1)
+            rclone("copyto", base, f"{self.rbase}/{key}")
+            self.pending.extend(drop)
+            self.files[key] = self.logstate(L1, sig1, -1, -1, "self")
+            self.files[key]["slim"] = name
+            # 4. the file here — only if it hasn't changed and the session isn't open now
+            now = os.lstat(path)
+            if (now.st_size, now.st_mtime_ns) == (ls.st_size, ls.st_mtime_ns) and sid not in self.open_now():
+                os.utime(out, ns=(ls.st_atime_ns, ls.st_mtime_ns))
+                os.replace(out, path)
+                self.files[key].update(size=L1, mtime=ls.st_mtime_ns)
+            else:
+                # left for the next run: the file is still the original at L0, the mark says what to take
+                self.files[key] = self.logstate(L0, sig0, -1, -1, None)
+            self.save()
+            self.slimmed += 1
+            self.slim_saved += L0 - L1
+            log(f"{key}: " + tx("slimmed ", "облегчена ") + f"{kb(L0)} → {kb(L1)}")
+        if self.slimmed:
+            self.flush_pending()
+            log((tx("would slim: ", "облегчил бы: ") if self.a.slim_dry else tx("slimmed: ", "облегчено: "))
+                + f"{self.slimmed}, " + tx("saved ", "экономия ") + kb(self.slim_saved))
 
     def outputs(self):
         """For sessync: open sessions that wait for another Mac's lines (id, that Mac), new branches
@@ -1336,6 +1587,8 @@ class Engine:
             return False
         if how == "conflict":
             return self.resolve(key, path, rf, a, extra, delta)
+        if how == "slim":
+            return self.slim_take(key, path, rf, extra, delta)
         L, base = rf.L, [rf.base[0], rf.base[1]]
         when = self.remote_when(rf)
         if how == "append":
@@ -1889,6 +2142,37 @@ def cmd_put_prompts(a):
     return 0
 
 
+def cmd_original(a):
+    """sessync original: the originals of a slimmed session's files from the storage, into --out."""
+    found = 0
+    for it in listing(a.marks):
+        key, _, name = it["Path"].rpartition("/")
+        m = MARK_RE.match(name)
+        if not key or not m or unsafe(key) or sid_of(key) != a.sid:
+            continue
+        dst = os.path.join(a.out, key)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        xz = dst + ".xz.sessync.tmp"
+        p = subprocess.run(["rclone", "copyto", f"{a.originals}/{m[5]}/{key}.xz", xz], capture_output=True)
+        if p.returncode != 0:
+            print(tx(f"{key}: no original in the storage (kept for a year after slimming, {m[5]})",
+                     f"{key}: оригинала в хранилище нет (хранится год после облегчения, {m[5]})"))
+            continue
+        d = lzma.LZMADecompressor()
+        with open(xz, "rb") as f, open(dst, "wb") as o:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                o.write(d.decompress(chunk))
+        os.remove(xz)
+        if os.path.getsize(dst) != int(m[1]):
+            raise Fail(tx("the original has a different size than recorded: ", "размер оригинала не тот, что записан: ") + key)
+        print(dst)
+        found += 1
+    return 0 if found else 2
+
+
 def main():
     global LOG
     os.umask(0o077)
@@ -1917,6 +2201,12 @@ def main():
     s.add_argument("--forgot-out")
     s.add_argument("--forgotten-out")
     s.add_argument("--own", metavar="KEY")         # prompt history: this Mac's file; the others' are only received
+    s.add_argument("--slim-marks", metavar="REMOTE")   # storage format 4: marks of slimmed transcripts
+    s.add_argument("--originals", metavar="REMOTE")    # where originals go, REMOTE/<date>/<file>.xz
+    s.add_argument("--slim-days", type=int, default=0)  # slim transcripts untouched this long (0 — no)
+    s.add_argument("--slim-max", type=int, default=20)  # at most this many per run…
+    s.add_argument("--slim-bytes", type=int, default=2 << 30)  # …and about this many bytes of originals
+    s.add_argument("--slim-dry", action="store_true")  # only say what would be slimmed
     s.add_argument("--log")
     k = sub.add_parser("ahead")
     for name in ("base", "seg", "history", "file", "state"):
@@ -1955,10 +2245,16 @@ def main():
     r.add_argument("--home", required=True)
     r.add_argument("--canon", required=True)
     r.add_argument("--log")
+    o2 = sub.add_parser("original")
+    o2.add_argument("sid")
+    o2.add_argument("--marks", required=True)
+    o2.add_argument("--originals", required=True)
+    o2.add_argument("--out", required=True)
+    o2.add_argument("--log")
     a = ap.parse_args()
     if not a.cmd:
-        ap.error(tx("a command is needed: sync, ahead, fetch, opened, describe, forget-local or put-prompts",
-                    "нужна команда: sync, ahead, fetch, opened, describe, forget-local или put-prompts"))
+        ap.error(tx("a command is needed: sync, ahead, fetch, opened, describe, forget-local, put-prompts or original",
+                    "нужна команда: sync, ahead, fetch, opened, describe, forget-local, put-prompts или original"))
     LOG = a.log
     try:
         if a.cmd == "fetch":
@@ -1974,6 +2270,8 @@ def main():
             return cmd_forget_local(a)
         if a.cmd == "put-prompts":
             return cmd_put_prompts(a)
+        if a.cmd == "original":
+            return cmd_original(a)
         os.makedirs(os.path.dirname(a.state), exist_ok=True)
         return Engine(a).run()
     except (Fail, OSError) as e:

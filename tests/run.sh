@@ -784,6 +784,112 @@ run Y now >/dev/null
 check "файл на месте ссылки: синхронизация проходит" run Z2 now
 check "файл на месте ссылки: через неё ничего не записано" test ! -e "$T/outside/target.txt"
 
+echo "== sessync slim: старые сессии облегчаются, оригинал — в хранилище, другие Mac берут облегчённую"
+mkdir -p "$T/s3/slimb"
+for m in SA SB; do mac $m; setconf $m slimb; done
+S1=51111111-1111-4111-8111-111111111111 S2=52222222-2222-4222-8222-222222222222
+S3=53333333-3333-4333-8333-333333333333 S4=54444444-4444-4444-8444-444444444444
+big() {  # big A project id — a session with long tool output (and a picture), untouched for 60 days
+  "$PY" - "$T/$1/projects/$2/$3.jsonl" "$3" <<'PY'
+import json, os, sys, time
+p, sid = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(p), exist_ok=True)
+rows, parent = [], None
+for i in range(20):
+    u, a, r = f"u{i}-{sid}", f"a{i}-{sid}", f"r{i}-{sid}"
+    rows.append({"type": "user", "uuid": u, "parentUuid": parent, "sessionId": sid,
+                 "message": {"role": "user", "content": f"вопрос номер {i} про облегчение"}})
+    rows.append({"type": "assistant", "uuid": a, "parentUuid": u, "sessionId": sid,
+                 "message": {"role": "assistant", "content": [
+                     {"type": "text", "text": f"ответ номер {i}"},
+                     {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": "cat big.log"}}]}})
+    out = (f"строка вывода {i} " * 900)
+    rows.append({"type": "user", "uuid": r, "parentUuid": a, "sessionId": sid,
+                 "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": out}]},
+                 "toolUseResult": {"stdout": out, "stderr": ""}})
+    parent = r
+rows.append({"type": "user", "uuid": "img-" + sid, "parentUuid": parent, "sessionId": sid,
+             "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD" * 5000}}]}})
+with open(p, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+t = time.time() - 60 * 86400
+os.utime(p, (t, t))
+PY
+}
+PY=${SESSYNC_PYTHON:-python3}
+big SA -tmp-sl $S1; big SA -tmp-sl $S2; big SA -tmp-sl $S3
+cp "$T/SA/projects/-tmp-sl/$S1.jsonl" "$T/orig1.jsonl"
+say SA -tmp-sl $S4 "свежая сессия, её не облегчать"
+run SA now >/dev/null; run SB now >/dev/null
+size() { wc -c < "$1" | tr -d ' '; }
+s0=$(size "$T/SA/projects/-tmp-sl/$S1.jsonl")
+check "slim без включения: выключено" has SA 'Сейчас: выключено' slim
+check "--dry-run: говорит, что облегчил бы" has SA 'облегчил бы' slim --dry-run 5
+check "--dry-run: файл не тронут" cmp "$T/SA/projects/-tmp-sl/$S1.jsonl" "$T/orig1.jsonl"
+check "--dry-run: формат хранилища прежний" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone cat ssk:keycheck' | grep -qx 'format 3'"
+check "slim run" has SA 'облегчено: 3' slim run 5
+s1=$(size "$T/SA/projects/-tmp-sl/$S1.jsonl")
+check "сессия стала легче" test "$s1" -lt "$((s0 / 3))"
+check "переписка на месте" contains "$T/SA/projects/-tmp-sl/$S1.jsonl" "вопрос номер 19 про облегчение"
+check "ответы на месте" contains "$T/SA/projects/-tmp-sl/$S1.jsonl" "ответ номер 7"
+check "картинка заменена пометкой" contains "$T/SA/projects/-tmp-sl/$S1.jsonl" "[sessync slim: image image/png"
+check "строк столько же" test "$(lines "$T/SA/projects/-tmp-sl/$S1.jsonl")" = "$(lines "$T/orig1.jsonl")"
+check "время файла прежнее (claude -r)" test -z "$(find "$T/SA/projects/-tmp-sl/$S1.jsonl" -newer "$T/orig1.jsonl")"
+check "свежая сессия не тронута" test "$(lines "$T/SA/projects/-tmp-sl/$S4.jsonl")" = 1
+check "хранилище перешло на формат 4" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone cat ssk:keycheck' | grep -qx 'format 4'"
+check "в хранилище — оригинал и метка" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -q '$S1.jsonl.xz'"
+check "второй раз ничего не облегчается" has SA 'отправлено файлов 0, получено 0' slim run 5
+check "B берёт облегчённую версию" run SB now
+check "B: тот же файл, что на A" cmp "$T/SA/projects/-tmp-sl/$S1.jsonl" "$T/SB/projects/-tmp-sl/$S1.jsonl"
+check "B: ни конфликтов, ни веток" test "$(ls "$T/SB/projects/-tmp-sl" | wc -l | tr -d ' ')" = 4
+check "B: второй раз ничего не передаётся" has SB 'отправлено файлов 0, получено 0' now
+check "A: второй раз ничего не передаётся" has SA 'отправлено файлов 0, получено 0' now
+check "original: оригинал из хранилища — байт в байт" sh -c "$(declare -f ss); T='$T' here='$here'; ss SB original $S1 '$T/orig-out' >/dev/null && cmp '$T/orig-out/-tmp-sl/$S1.jsonl' '$T/orig1.jsonl'"
+check "original несуществующей: понятный ответ" has SB 'не облегчалась' original $S4
+
+echo "== sessync slim: дописанное на другом Mac, открытая сессия, прерванный запуск, forget"
+S5=55555555-5555-4555-8555-555555555555 S6=56666666-6666-4666-8666-666666666666
+S7=57777777-7777-4777-8777-777777777777
+big SA -tmp-sl2 $S5; big SA -tmp-sl2 $S6; big SA -tmp-sl2 $S7
+run SA now >/dev/null; run SB now >/dev/null
+say SB -tmp-sl2 $S5 "дописано на B до того, как A облегчил"
+check "A облегчает, пока B не синхронизировался" has SA 'облегчено' slim run 1
+check "B: облегчённая версия и своя строка поверх" run SB now
+check "B: своя строка на месте" contains "$T/SB/projects/-tmp-sl2/$S5.jsonl" "дописано на B до того"
+run SB now >/dev/null; run SA now >/dev/null
+check "A получил строку B" contains "$T/SA/projects/-tmp-sl2/$S5.jsonl" "дописано на B до того"
+check "A и B сошлись" cmp "$T/SA/projects/-tmp-sl2/$S5.jsonl" "$T/SB/projects/-tmp-sl2/$S5.jsonl"
+check "ни копий, ни веток" test "$(find "$T/SA/projects/-tmp-sl2" "$T/SB/projects/-tmp-sl2" -name '*.jsonl*' | wc -l | tr -d ' ')" = 6
+cp "$T/SB/projects/-tmp-sl2/$S6.jsonl" "$T/orig2.jsonl"
+check "A облегчает вторую" has SA 'облегчено' slim run 1
+check "открытая на B: файл не меняется" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_OPEN_SID=$S6 ss SB now >/dev/null; cmp '$T/SB/projects/-tmp-sl2/$S6.jsonl' '$T/orig2.jsonl'"
+check "закрылась — облегчённая версия приходит" sh -c "$(declare -f ss); T='$T' here='$here'; ss SB now >/dev/null; cmp '$T/SA/projects/-tmp-sl2/$S6.jsonl' '$T/SB/projects/-tmp-sl2/$S6.jsonl'"
+# прерванный запуск: облегчённая версия уже в хранилище, а здесь ещё оригинал
+cp "$T/SB/projects/-tmp-sl2/$S7.jsonl" "$T/orig3.jsonl"
+check "A облегчает третью" has SA 'облегчено' slim run 1
+cp "$T/orig3.jsonl" "$T/SA/projects/-tmp-sl2/$S7.jsonl"
+python3 - "$(stf SA engine/projects.json)" "-tmp-sl2/$S7.jsonl" "$T/orig3.jsonl" <<'PY'
+import hashlib, json, os, sys
+p, key, orig = sys.argv[1:]
+d = json.load(open(p))
+n = os.path.getsize(orig)
+with open(orig, "rb") as f:
+    f.seek(max(0, n - 4096)); sig = hashlib.sha256(f.read()).hexdigest()
+d["files"][key] = {"s": n, "sig": sig, "size": -1, "mtime": -1, "base": None}
+json.dump(d, open(p, "w"))
+PY
+check "прерванный запуск: следующий берёт облегчённую из хранилища" run SA now
+run SB now >/dev/null
+check "прерванный запуск: A и B сошлись" cmp "$T/SA/projects/-tmp-sl2/$S7.jsonl" "$T/SB/projects/-tmp-sl2/$S7.jsonl"
+check "прерванный запуск: без копий" test ! -e "$T/SA/projects/-tmp-sl2/$S7.jsonl.conflict1"
+check "forget облегчённой" has SA 'Готово' forget $S7 -y
+check "forget: метки и оригинала больше нет" sh -c "$(declare -f at); T='$T' here='$here'; ! at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -qE '$S7.jsonl(.xz|/0)'"
+check "forget: оригинал — в корзине" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:trash' | grep -q 'originals/.*$S7.jsonl.xz'"
+check "оригиналы старше года удаляются" sh -c "$(declare -f at ss); T='$T' here='$here'; at SA 'rclone mkdir ss:originals/2020-01-01; echo x | rclone rcat ss:originals/2020-01-01/x.xz'; rm -f '$T/SA/state/sessync/originals-cleaned'; ss SA now >/dev/null; ! at SA 'rclone lsf ss:originals' | grep -q 2020-01-01"
+check "slim on / off — в настройках" sh -c "$(declare -f ss); T='$T' here='$here'; ss SA slim on 40 >/dev/null && grep -qx SLIM_DAYS=40 '$T/SA/config/sessync/config' && ss SA slim off >/dev/null && grep -qx SLIM_DAYS=0 '$T/SA/config/sessync/config'"
+check "английский: slim -h" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_LANG=en ss SA slim | grep -q 'make old sessions lighter'"
+
 echo "== English"
 en() { SESSYNC_LANG=en ss "$@"; }
 check "английский: итог синхронизации" sh -c "$(declare -f ss en); T='$T' here='$here'; en A now | grep -q 'Done in'"
