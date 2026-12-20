@@ -57,7 +57,8 @@ forget took lines out of it on its Mac. This Mac's own file, rewritten here, goe
 Slimming (sessync slim, storage format 4): a transcript untouched for --slim-days, settled with the
 storage and closed, gets a lighter copy (lib/slim.py: the conversation stays, bulky tool output and
 images go). This is the one rewrite of a transcript, done like a snapshot in a replicated log (Raft's
-InstallSnapshot): first the original goes compressed to --originals/<date>/<file>.xz and is read back
+InstallSnapshot): first the original goes compressed to --originals/<date>/<file>.zst (.xz without
+zstd; lib/orig.py) and is checked there
 and compared, then a mark --slim-marks/<file>/<L0>-<sig0>-<L1>-<sig1>-<date> (the original's end and
 signature, the light version's), then the light version becomes the base (the tails go), and last
 the file here is replaced — if it hasn't changed meanwhile. Any Mac (this one after an interrupted
@@ -87,7 +88,6 @@ import errno
 import filecmp
 import hashlib
 import json
-import lzma
 import os
 import re
 import shutil
@@ -101,6 +101,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: lib/ is not on the path
 import slim as slimmer  # noqa: E402
+import orig as archive  # noqa: E402
 
 W = 4096                                             # signature window: the last 4 KB before a point
 QUIET = int(os.environ.get("SESSYNC_QUIET", 3600))   # a session "went quiet" — may be folded
@@ -1144,12 +1145,16 @@ class Engine:
         for key in self.forget_slim:
             # its original: to the trash (not "now"), then out of the storage; then the mark
             L0, _, _, _, date, name = self.marks[key]
-            orig = f"{self.a.originals}/{date}/{key}.xz"
-            if sid_of(key) not in self.now and self.a.trash:
-                subprocess.run(["rclone", "copyto", orig, f"{self.a.trash}/originals/{date}/{key}.xz"],
-                               capture_output=True)  # an original older than a year is gone already
-            subprocess.run(["rclone", "deletefile", orig], capture_output=True)
+            for ext in archive.EXTS:
+                orig = f"{self.a.originals}/{date}/{key}{ext}"
+                if sid_of(key) not in self.now and self.a.trash:
+                    subprocess.run(["rclone", "copyto", orig, f"{self.a.trash}/originals/{date}/{key}{ext}"],
+                                   capture_output=True)  # an original older than a year is gone already
+                subprocess.run(["rclone", "deletefile", orig], capture_output=True)
             rclone("deletefile", f"{self.a.slim_marks}/{key}/{name}")
+        for key in set(self.forget_slim) | set(self.forget_here):
+            if self.a.full and os.path.exists(os.path.join(self.a.full, key + ".zst")):
+                os.remove(os.path.join(self.a.full, key + ".zst"))
         now = [sid for sid, kind in self.forgot if kind == "now"]
         if now and self.a.trash:
             # "now": its copies in the trash of every day go too — the base, the tails, the session's
@@ -1221,6 +1226,7 @@ class Engine:
                                "изменился во время синхронизации — облегчённую версию возьму в следующий раз"))
             return False
         end = complete_end(path, l.size, L0)
+        self.keep_text(key, path, L0)
         tmp = path + ".sessync.tmp"
         clone_prefix(delta, tmp, rf.L)
         if end > L0 and rf.L > L1:
@@ -1275,36 +1281,60 @@ class Engine:
         return out
 
     def upload_original(self, key, path, end, date):
-        """The original, compressed, into the storage — and read back and compared before anything else."""
-        xz = os.path.join(self.work, "orig", key + ".xz")
-        os.makedirs(os.path.dirname(xz), exist_ok=True)
-        h = hashlib.sha256()
-        c = lzma.LZMACompressor(preset=3)
-        with open(path, "rb") as f, open(xz, "wb") as o:
-            left = end
-            while left > 0:
-                chunk = f.read(min(left, 1 << 20))
-                if not chunk:
-                    raise Fail(tx("the file got shorter during the sync: ", "файл стал короче во время синхронизации: ") + path)
-                left -= len(chunk)
-                h.update(chunk)
-                o.write(c.compress(chunk))
-            o.write(c.flush())
-        dst = f"{self.a.originals}/{date}/{key}.xz"
-        rclone("copyto", xz, dst)
-        back = os.path.join(self.work, "orig-back")
-        rclone("copyto", dst, back)
-        h2, d = hashlib.sha256(), lzma.LZMADecompressor()
-        with open(back, "rb") as f:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    break
-                h2.update(d.decompress(chunk))
-        os.remove(back)
-        os.remove(xz)
-        if h2.digest() != h.digest():
-            raise Fail(tx("the original read back from the storage differs: ", "оригинал, прочитанный из хранилища, отличается: ") + key)
+        """The original, compressed, into the storage — checked there before anything else: the
+        compressed file unpacks to the same bytes here, then rclone cryptcheck compares the storage's
+        checksum with this file encrypted the same way (no download); a storage without checksums —
+        read back and compared."""
+        base = os.path.join(self.work, "orig", key)
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        try:
+            ext, h = archive.pack(path, end, base)
+        except EOFError:
+            raise Fail(tx("the file got shorter during the sync: ", "файл стал короче во время синхронизации: ") + path)
+        packed = base + ext
+        if archive.digest(packed) != h:
+            raise Fail(tx("the compressed original doesn't unpack to the same bytes: ",
+                          "сжатый оригинал не распаковывается в те же байты: ") + key)
+        folder, name = os.path.split(f"{date}/{key}{ext}")
+        dst_dir = f"{self.a.originals}/{folder}"
+        rclone("copyto", packed, f"{dst_dir}/{name}")
+        if not self.cryptcheck(packed, dst_dir, name):
+            log(f"{key}: " + tx("the storage gave no checksum of the original — reading it back",
+                               "хранилище не дало контрольной суммы оригинала — читаю его обратно"))
+            back = os.path.join(self.work, "orig-back" + ext)
+            rclone("copyto", f"{dst_dir}/{name}", back)
+            same = archive.digest(back) == h
+            os.remove(back)
+            if not same:
+                raise Fail(tx("the original read back from the storage differs: ",
+                              "оригинал, прочитанный из хранилища, отличается: ") + key)
+        os.remove(packed)
+        return ext
+
+    def cryptcheck(self, local, remote_dir, name):
+        """True if the storage holds exactly this file (by checksum, without a download)."""
+        d = os.path.join(self.work, "cc")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        os.link(local, os.path.join(d, name))
+        match = os.path.join(self.work, "cc-match")
+        p = subprocess.run(["rclone", "cryptcheck", d, remote_dir, "--include", "/" + archive.rx_glob(name),
+                            "--match", match], capture_output=True)
+        ok = p.returncode == 0 and os.path.exists(match) and \
+            open(match, encoding="utf-8").read().splitlines() == [name]
+        shutil.rmtree(d, ignore_errors=True)
+        if os.path.exists(match):
+            os.remove(match)
+        return ok
+
+    def keep_text(self, key, path, end):
+        """The text copy for sessync find --raw: what slimming cuts stays searchable here."""
+        if not self.a.full:
+            return
+        try:
+            archive.text_copy_of(path, end, os.path.join(self.a.full, key + ".zst"))
+        except (OSError, EOFError) as e:
+            log(f"{key}: " + tx("no text copy for the search: ", "нет копии текста для поиска: ") + str(e))
 
     def do_slim(self, forget):
         if not self.a.slim_days or self.a.mode != "normal":
@@ -1346,7 +1376,8 @@ class Engine:
                     log(f"{key}: " + tx("slimmed differently before — left as it is", "раньше облегчена иначе — оставляю как есть"))
                     continue
                 date, name = m[4], m[5]
-            # 1. the original, read back and compared; 2. the mark; 3. the light version as the base
+            # 1. the original, checked in the storage; 2. the mark; 3. the light version as the base
+            self.keep_text(key, path, L0)
             self.upload_original(key, path, L0, date)
             if m is None:
                 mk = os.path.join(self.work, "mark", key, name)
@@ -2142,30 +2173,52 @@ def cmd_put_prompts(a):
     return 0
 
 
+def fetch_original(a, key, date, dst_base):
+    """The compressed original of key into dst_base + ext. → that path, or None if the storage has none."""
+    for ext in archive.EXTS:
+        p = subprocess.run(["rclone", "copyto", f"{a.originals}/{date}/{key}{ext}", dst_base + ext],
+                           capture_output=True)
+        if p.returncode == 0:
+            return dst_base + ext
+    return None
+
+
 def cmd_original(a):
-    """sessync original: the originals of a slimmed session's files from the storage, into --out."""
+    """sessync original: the originals of a slimmed session's files from the storage, into --out.
+    With --text (sessync slim index): only the text copies for the search, for every slimmed file
+    here that has none."""
     found = 0
     for it in listing(a.marks):
         key, _, name = it["Path"].rpartition("/")
         m = MARK_RE.match(name)
-        if not key or not m or unsafe(key) or sid_of(key) != a.sid:
+        if not key or not m or unsafe(key):
+            continue
+        if a.text:
+            txt = os.path.join(a.text, key + ".zst")
+            if os.path.exists(txt) or not os.path.exists(os.path.join(a.local, key)):
+                continue
+            os.makedirs(a.out, exist_ok=True)
+            got = fetch_original(a, key, m[5], os.path.join(a.out, "orig"))
+            if not got:
+                continue
+            try:
+                archive.text_copy(archive.unpack(got), txt)
+            finally:
+                os.remove(got)
+            print(key)
+            found += 1
+            continue
+        if sid_of(key) != a.sid:
             continue
         dst = os.path.join(a.out, key)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        xz = dst + ".xz.sessync.tmp"
-        p = subprocess.run(["rclone", "copyto", f"{a.originals}/{m[5]}/{key}.xz", xz], capture_output=True)
-        if p.returncode != 0:
+        got = fetch_original(a, key, m[5], dst + ".sessync.tmp")
+        if not got:
             print(tx(f"{key}: no original in the storage (kept for a year after slimming, {m[5]})",
                      f"{key}: оригинала в хранилище нет (хранится год после облегчения, {m[5]})"))
             continue
-        d = lzma.LZMADecompressor()
-        with open(xz, "rb") as f, open(dst, "wb") as o:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    break
-                o.write(d.decompress(chunk))
-        os.remove(xz)
+        archive.unpack_to(got, dst)
+        os.remove(got)
         if os.path.getsize(dst) != int(m[1]):
             raise Fail(tx("the original has a different size than recorded: ", "размер оригинала не тот, что записан: ") + key)
         print(dst)
@@ -2202,7 +2255,8 @@ def main():
     s.add_argument("--forgotten-out")
     s.add_argument("--own", metavar="KEY")         # prompt history: this Mac's file; the others' are only received
     s.add_argument("--slim-marks", metavar="REMOTE")   # storage format 4: marks of slimmed transcripts
-    s.add_argument("--originals", metavar="REMOTE")    # where originals go, REMOTE/<date>/<file>.xz
+    s.add_argument("--originals", metavar="REMOTE")    # where originals go, REMOTE/<date>/<file>.zst|.xz
+    s.add_argument("--full", metavar="DIR")            # text copies of slimmed files, DIR/<file>.zst
     s.add_argument("--slim-days", type=int, default=0)  # slim transcripts untouched this long (0 — no)
     s.add_argument("--slim-max", type=int, default=20)  # at most this many per run…
     s.add_argument("--slim-bytes", type=int, default=2 << 30)  # …and about this many bytes of originals
@@ -2246,10 +2300,12 @@ def main():
     r.add_argument("--canon", required=True)
     r.add_argument("--log")
     o2 = sub.add_parser("original")
-    o2.add_argument("sid")
+    o2.add_argument("sid", nargs="?")
     o2.add_argument("--marks", required=True)
     o2.add_argument("--originals", required=True)
     o2.add_argument("--out", required=True)
+    o2.add_argument("--text")      # text copies of every slimmed file here into this folder
+    o2.add_argument("--local")     # the projects folder here (with --text)
     o2.add_argument("--log")
     a = ap.parse_args()
     if not a.cmd:

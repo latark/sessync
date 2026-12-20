@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.2.1 — 2026-12-20
+
+- `sessync slim` is about three times faster. The time went to the network, not to slimming: each original was
+  uploaded and then downloaded back to be checked. Now the compressed original is checked here (it unpacks to the
+  same bytes) and in the storage with `rclone cryptcheck`, which compares the storage's checksum without a download;
+  a storage that gives no checksum is read back as before. Originals are compressed with zstd (`-9 --long=27`,
+  all cores): about a second for 150 MB instead of 30 s with xz, and 15–20 % smaller. Originals written by 3.2.0
+  (`.xz`) are read as before; without zstd an original is still written as `.xz`.
+- `sessync find --raw` finds what slimming cut. The session's text without pictures stays on this Mac as a
+  zstd-compressed copy (2–6 % of the session, `~/.cache/sessync/full/`), and ripgrep searches it as it is. A Mac
+  that takes a slimmed session from another Mac makes the copy from its own original; `sessync slim index` makes
+  the copies for sessions slimmed before (it downloads their originals once). `sessync forget` deletes the copy.
+- zstd is a new dependency (`install.sh`, the Homebrew formula).
+
 ## 3.2.0 — 2026-12-20
 
 - `sessync slim` makes old sessions lighter. Long tool output and input keep their first 1200 and last 400

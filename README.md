@@ -217,15 +217,20 @@ sessync original 3bb6f76a   # the original of a slimmed session, from the storag
 ```
 
 It is off until you turn it on. Before a session is slimmed, its original goes to the storage
-(`originals/<date>/`, xz-compressed, encrypted like everything else) and is read back and checked
-byte for byte; the slimmed file is checked against the original (the same lines, ids and text). Only
+(`originals/<date>/`, compressed with zstd, encrypted like everything else) and is checked there:
+the compressed file unpacks to the same bytes here, and `rclone cryptcheck` compares the storage's
+checksum with it — no download (a storage without checksums: read back and compared); the slimmed file is checked against the original (the same lines, ids and text). Only
 then is it sent as the session's new version, and only then is the file here replaced — not while
 the session is open and not if it changed meanwhile; its time is kept. The original stays a year
 (`ORIGINALS_DAYS=365`), the slimmed version for good.
 
 Search: `sessync find` searches the conversation, and slimming doesn't touch it, so it finds the
-same sessions as before. `--raw` searches tool output too, and in a slimmed session only what was
-kept of it; the rest is in the original.
+same sessions as before. `--raw` searches tool output too — in a slimmed session also what was cut:
+the session's text without pictures stays here as a zstd-compressed copy (2–6 % of the session, in
+`~/.cache/sessync/full/`), and ripgrep searches it as it is. A Mac that takes a slimmed session from
+another Mac makes the copy from its own original. Sessions slimmed before 3.2.1, or where there was
+no zstd: `sessync slim index` downloads their originals once and makes the copies. The pictures
+themselves are only in the original: `sessync original <id>`.
 
 The first run on a storage raises its format to 4: install this version on all your Macs first —
 an older one stops on format 4 (that is how it doesn't upload the old file back). Your other Macs

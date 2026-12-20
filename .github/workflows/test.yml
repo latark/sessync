@@ -9,7 +9,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: brew install rclone ripgrep jq
+      - run: brew install rclone ripgrep jq zstd
       - name: tests (Homebrew python)
         run: tests/run.sh
       - name: tests (system python 3.9)
