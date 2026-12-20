@@ -1565,9 +1565,11 @@ EOF
         say "Downloading the originals of slimmed sessions that have no text copy here…" \
           "Скачиваю оригиналы облегчённых сессий, у которых здесь нет копии текста…"
         w="$st/engine/work-index"; mkdir -p "$w"
-        n=$(engine original --text "$FULL" --local "$cfg/projects" --marks ss:slim --originals ss:originals \
-          --out "$w" | tee /dev/stderr | wc -l | tr -d ' ')
-        rm -r "$w" 2>/dev/null
+        engine original --text "$FULL" --local "$cfg/projects" --marks ss:slim --originals ss:originals \
+          --out "$w" > "$w.list"; rc=$?
+        n=$(wc -l < "$w.list" | tr -d ' '); cat "$w.list"
+        rm -r "$w" "$w.list" 2>/dev/null
+        [ $rc -eq 0 ] || [ $rc -eq 2 ] || { say "Failed (code $rc): sessync log" "Не получилось (код $rc): sessync log"; exit 1; }
         say "Text copies made: $n ($(du -sh "$FULL" 2>/dev/null | cut -f1) in all)" \
           "Сделано копий текста: $n (всего $(du -sh "$FULL" 2>/dev/null | cut -f1))" ;;
       ""|-h|--help|status)

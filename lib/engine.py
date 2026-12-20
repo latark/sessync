@@ -2178,7 +2178,7 @@ def fetch_original(a, key, date, dst_base):
     for ext in archive.EXTS:
         p = subprocess.run(["rclone", "copyto", f"{a.originals}/{date}/{key}{ext}", dst_base + ext],
                            capture_output=True)
-        if p.returncode == 0:
+        if p.returncode == 0 and os.path.exists(dst_base + ext):   # S3: a missing source is "nothing to copy"
             return dst_base + ext
     return None
 
