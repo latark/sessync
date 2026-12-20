@@ -2,7 +2,7 @@
 
 ## 3.2.1 — 2026-12-20
 
-- `sessync slim` is about three times faster. The time went to the network, not to slimming: each original was
+- `sessync slim` is several times faster: on a real storage a 140 MB session took 41 s instead of 7–10 min. The time went to the network, not to slimming: each original was
   uploaded and then downloaded back to be checked. Now the compressed original is checked here (it unpacks to the
   same bytes) and in the storage with `rclone cryptcheck`, which compares the storage's checksum without a download;
   a storage that gives no checksum is read back as before. Originals are compressed with zstd (`-9 --long=27`,
