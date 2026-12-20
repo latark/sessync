@@ -56,9 +56,11 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    it. Own off-chain tails are garbage only after the file was settled in this run.
 3. **Storage format.** crypt parameters and the layout — `v1/` (`projects/`, `history/`,
    `seg/<tree>/<file path>/<tail>`, `trash/<date>/…` (`history/<id>/<Mac>.jsonl` — prompts of a
-   forgotten session), `forgotten/<session id>`), `v1-check/keycheck`. The check file's first line
-   (`cc-sync key check v1`, from the tool's old name) never changes; the second is the format
-   (`FORMAT`), the third — the storage's home folder (`home /Users/…`). A tail is named
+   forgotten session), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
+   <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.xz`), `v1-check/keycheck`. The
+   check file's first line (`cc-sync key check v1`, from the tool's old name) never changes; the
+   second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 3 stays otherwise),
+   the third — the storage's home folder (`home /Users/…`). A tail is named
    `<start:016d>-<end:016d>-<level>-<signature:12>-<Mac>`. Changing the layout or names means
    raising `FORMAT` and a migration: old data must stay readable, old versions must stop.
 4. **Transcripts are only appended to** — tails, signatures of the last 4 KB and the search index
@@ -66,7 +68,14 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    storage didn't change; otherwise it's a conflict. Only whole lines are sent. The home-folder
    mapping renames the first path component only and never touches file contents (prompt history is
    merged line by line and may be rewritten). If Claude Code starts rewriting transcripts, revisit
-   all of this.
+   all of this. **The one exception is `sessync slim`** (`lib/slim.py`, off unless turned on), in
+   this order and never otherwise: the original goes to `originals/` and is read back and compared
+   by sha256; `slim.check` passes (the same lines, ids, conversation text); the mark goes to
+   `slim/`; the slimmed file goes as the new base and the tails to `pending`; the local file is
+   replaced only if unchanged and not open, keeping its mtime. Another Mac takes the slimmed version
+   only if its file matches the mark's `L0`/`sig0` (its later lines go on top) and the storage
+   holds `L1`/`sig1`; otherwise it is a conflict with a copy. Slimming never touches user or
+   assistant text, uuids or the chain.
 5. **Files in `~/.local/state/sessync/`** are a contract with users' status lines: `error` (one
    line, in the interface language), `conflicts` (a number), `off` (a mark), `last` (tab-separated
    fields: time, epoch, sent, received, seconds, kind; only the last may be empty). Machine checks

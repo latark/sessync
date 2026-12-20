@@ -142,6 +142,8 @@ base64 or hex, a value after `password=`, `token=`, `secret=`) is shown as `***`
 | `sessync trash` | deleted sessions in the storage trash |
 | `sessync restore <id>` | bring a session back from the trash; a forgotten one — with its prompts |
 | `sessync forget <id>` | delete a session here, in the storage and on your other Macs, with its prompts; `restore` can bring it back within 30 days, `--now` deletes it for good at once; `! sessync forget` inside a session deletes that session once you leave it |
+| `sessync slim` | make old sessions lighter: `on [days]` / `off`, `run [N]`, `--dry-run`; see "Lighter old sessions" |
+| `sessync original <id>` | download a slimmed session's original from the storage |
 | `sessync deletes` | what was deleted when sync stopped on a mass deletion; `--undo` brings it back, `--apply` deletes everywhere |
 | `sessync setup` | storage (`--storage` to change it), keys, password |
 | `sessync export` | save the keys and the password to Passwords |
@@ -197,6 +199,38 @@ project paths in the prompt history the same way. The conversation itself stays 
 messages mention the other path, which doesn't get in the way of resuming. Projects outside the home
 folder need the same path on all Macs. Very long paths, which Claude Code shortens with a hash,
 can't be renamed.
+
+## Lighter old sessions
+
+Most of a long session's size is tool output (files read, command output, web pages) and pictures,
+not the conversation. `sessync slim` cuts them in sessions that haven't changed for a while: every
+line stays (the same uuids, the same chain, `claude -r` works as before), the conversation stays
+word for word, and a long tool result or input keeps its first 1200 and last 400 characters with a
+note in between; a picture becomes a short text note. A typical old session gets 2–7 times smaller.
+
+```bash
+sessync slim --dry-run      # what it would slim and how much it would save — changes nothing
+sessync slim run 5          # slim the 5 biggest old sessions now
+sessync slim on 30          # from now on, slim sessions untouched for 30 days (20 per run at most)
+sessync slim off
+sessync original 3bb6f76a   # the original of a slimmed session, from the storage
+```
+
+It is off until you turn it on. Before a session is slimmed, its original goes to the storage
+(`originals/<date>/`, xz-compressed, encrypted like everything else) and is read back and checked
+byte for byte; the slimmed file is checked against the original (the same lines, ids and text). Only
+then is it sent as the session's new version, and only then is the file here replaced — not while
+the session is open and not if it changed meanwhile; its time is kept. The original stays a year
+(`ORIGINALS_DAYS=365`), the slimmed version for good.
+
+Search: `sessync find` searches the conversation, and slimming doesn't touch it, so it finds the
+same sessions as before. `--raw` searches tool output too, and in a slimmed session only what was
+kept of it; the rest is in the original.
+
+The first run on a storage raises its format to 4: install this version on all your Macs first —
+an older one stops on format 4 (that is how it doesn't upload the old file back). Your other Macs
+take the slimmed version with their next sync; lines a Mac appended to that session in the meantime
+are kept on top of it, and a session open there waits until it closes.
 
 ## Trash
 
@@ -364,9 +398,17 @@ sessions deleted again.
   On each Mac all these files are merged line by line, without repeats. When `sessync forget` takes
   a session's prompts out of a Mac's file, that Mac sends the file whole, and the others take the
   new version.
+- **Slimming** (`sessync slim`) is the one time a session file is rewritten shorter. The Mac keeps
+  the original in `originals/`, then writes a mark `slim/<session>/<old size>-<old signature>-<new
+  size>-<new signature>-<date>` and sends the slimmed file as the new base, with all tails going.
+  A Mac that meets the mark and whose file is the old version up to the old size (its signature
+  matches there) takes the slimmed one and appends its own lines after the old size on top of it; a
+  file that went another way is kept as a copy (`.conflict1`). Only a Mac with slimming on raises
+  the format.
 - **Format.** The storage format is recorded in a check file. When the format is newer than the
   installed version knows, that version stops instead of writing the old way. Format 3 came with
-  `sessync forget`: a 2.x version would bring forgotten prompts back, so it stops.
+  `sessync forget`: a 2.x version would bring forgotten prompts back, so it stops. Format 4 came
+  with `sessync slim`: a 3.1 version would take a slimmed session for a conflict.
 - **Files on this Mac:** state in `~/.local/state/sessync/` (log, status-line marks, engine state,
   sessions waiting to be forgotten), settings in `~/.config/sessync/config`, search index in
   `~/.cache/sessync/find`.
