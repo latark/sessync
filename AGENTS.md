@@ -70,9 +70,9 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    one is `@NAME<rest>` in every tree, and `folders/<NAME>/<quoted path>` are empty marks of the
    folders a name stands for. A move to the name (`move_there`) writes the new place in full before
    the old one is deleted, so it can stop anywhere and be run again; the slim mark and original of the
-  old name go with it, and an attachment is "already moved" only if its content is the same. `forget
-  --now` deletes every original of the session by a list of `originals/`, then the marks; an original
-  that can't be deleted is an error, so "for good" is not said. Changing the layout or names means
+   old name go with it, and an attachment is "already moved" only if its content is the same. `forget
+   --now` deletes every original of the session by a list of `originals/`, then the marks; an original
+   that can't be deleted is an error, so "for good" is not said. Changing the layout or names means
    raising `FORMAT` and a migration: old data must stay readable, old versions must stop.
 4. **Transcripts are only appended to** — tails, signatures of the last 4 KB and the search index
    by offset all depend on it. The engine sends a rewritten file whole only if it got longer and the
