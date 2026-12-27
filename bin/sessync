@@ -1268,7 +1268,7 @@ print(("  из них дописанные части сессий (хвосты
           failed=$((failed + 1))
           say "Not deleted: ${f/#$HOME/~} — ${err##*: }" "Не удалено: ${f/#$HOME/~} — ${err##*: }"
         fi
-      done <<< "$files"
+      done < <(printf '%s\n' "$files")   # not <<<: bash 3.2 needs a temporary file for it
       if [ "$failed" -gt 0 ]; then
         say "$failed cop$([ "$failed" -eq 1 ] && echo y || echo ies) not deleted; the conflict stays, the copies stay where they are" \
           "Не удалено копий: $failed; конфликт остаётся, копии лежат на месте"
