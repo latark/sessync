@@ -1261,7 +1261,19 @@ print(("  из них дописанные части сессий (хвосты
     files=$(find "$cfg/projects" -name '*.conflict[0-9]*' -not -path '*/memory/*' 2>/dev/null)
     forks=$(tail -n 20 "$st/forks" 2>/dev/null)
     if [ "${2:-}" = --delete ]; then
-      [ -n "$files" ] && printf '%s\n' "$files" | while IFS= read -r f; do rm -f -- "$f"; done
+      failed=0
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! err=$(rm -f -- "$f" 2>&1); then
+          failed=$((failed + 1))
+          say "Not deleted: ${f/#$HOME/~} — ${err##*: }" "Не удалено: ${f/#$HOME/~} — ${err##*: }"
+        fi
+      done <<< "$files"
+      if [ "$failed" -gt 0 ]; then
+        say "$failed cop$([ "$failed" -eq 1 ] && echo y || echo ies) not deleted; the conflict stays, the copies stay where they are" \
+          "Не удалено копий: $failed; конфликт остаётся, копии лежат на месте"
+        exit 1
+      fi
       rm -f "$st/conflicts"
       say "Copies deleted; they leave the storage with the next sync" "Копии удалены; из хранилища они уйдут при следующей синхронизации"
       exit 0

@@ -1195,5 +1195,19 @@ rm "$s"; printf '{ "model": "opus", сломано\n' > "$s"
 check "install.sh: settings.json с ошибкой — отказ" not inst install.sh
 check "install.sh: settings.json с ошибкой не тронут" grep -q 'сломано' "$s"
 
+echo "== conflicts --delete: копия, которую не удалить, — не «удалено»"
+mac D
+ro="$T/D/projects/-tmp-p5/ro"; mkdir -p "$ro" "$(dirname "$(stf D conflicts)")"
+printf 'копия\n' > "$ro/s9.jsonl.conflict1"; echo "конфликт" > "$(stf D conflicts)"
+chmod a-w "$ro"   # папка без права записи: rm не может удалить файл
+check "копия не удалилась — код не 0" not run D conflicts --delete
+check "назван файл, который не удалился" has D "s9.jsonl.conflict1" conflicts --delete
+check "не написано «Копии удалены»" not has D "Копии удалены" conflicts --delete
+check "копия на месте" test -e "$ro/s9.jsonl.conflict1"
+check "метка конфликта осталась" test -e "$(stf D conflicts)"
+chmod u+w "$ro"   # вернуть права, чтобы временная папка удалилась
+check "после возврата прав копия удаляется, код 0" run D conflicts --delete
+check "метка конфликта снята после удаления" test ! -e "$(stf D conflicts)"
+
 echo
 if [ "$fails" -eq 0 ]; then echo "Все проверки прошли"; else echo "Не прошло: $fails"; exit 1; fi
