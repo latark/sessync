@@ -753,8 +753,8 @@ check "поиск на V: путь проекта — свой" sh -c "$(declare
 check "status на V называет пересчёт папок" sh -c "$(declare -f ss); T='$T' here='$here'; HOME=/home/bob ss V status | grep -q '/Users/alice в хранилище = /home/bob'"
 
 echo "== Один проект в разных папках: ~/work и ~/Projects под одним именем"
-mkdir -p "$T/s3/bucket8"
-pairs() { local m=$1; shift; setconf "$m" "${PB:-bucket8}"; printf '%s\n' "$@" >> "$T/$m/config/sessync/config"; }
+mkdir -p "$T/s3/names"   # свои хранилища: bucket8 и bucket9 заняты другими разделами
+pairs() { local m=$1; shift; setconf "$m" "${PB:-names}"; printf '%s\n' "$@" >> "$T/$m/config/sessync/config"; }
 ma() { HOME=/Users/alice ss MA "$@"; }     # ~/work
 mb() { HOME=/home/bob ss MB "$@"; }        # ~/Projects, другая домашняя папка
 tell() {  # tell Mac id папка текст — реплика в сессии, папка названа, как её называет Claude Code
@@ -801,10 +801,10 @@ ma now >/dev/null; mb now >/dev/null; ma now >/dev/null
 check "повторный запуск ничего не меняет" test "$a1$b1$s1" = "$(tree MA)$(tree MB)$(keys MA)"
 
 echo "== Имена папок: переезд того, что уже лежит в хранилище"
-mkdir -p "$T/s3/bucket9"; PB=bucket9
+mkdir -p "$T/s3/moved"; PB=moved
 na() { HOME=/Users/alice ss NA "$@"; }
 nb() { HOME=/home/bob ss NB "$@"; }
-for m in NA NB; do mac $m; setconf $m bucket9; done
+for m in NA NB; do mac $m; setconf $m moved; done
 tell NA q1 /Users/alice/work/app "старая A"
 tell NA q2 /Users/alice/work "сама папка"
 tell NB q3 /home/bob/Projects/app "старая B"
@@ -815,7 +815,7 @@ tell NA q1 /Users/alice/work/app "хвост A"; na now >/dev/null   # в хра
 check "без пар формат прежний" sh -c "$(declare -f at); T='$T' here='$here'; at NA 'rclone cat ssk:keycheck' | grep -qx 'format 3'"
 check "без пар путь — в имени папки, как раньше" sh -c "$(declare -f at keys); T='$T' here='$here'; keys NA | grep -q '^-Users-alice-work-app/q1' && ! keys NA | grep -q '^@'"
 check "без пар нет ни карты, ни папки имён в хранилище" sh -c "$(declare -f at); T='$T' here='$here'; [ ! -e '$T/NA/state/sessync/map.json' ] && ! at NA 'rclone lsf ss:' | grep -q folders"
-cp -R "$T/s3/bucket9" "$T/s3/bucket9i"; for m in NA NB; do cp -R "$T/$m" "$T/${m}0"; done   # для обрыва
+cp -R "$T/s3/moved" "$T/s3/movedi"; for m in NA NB; do cp -R "$T/$m" "$T/${m}0"; done   # для обрыва
 pairs NA '~/work = WORK'; pairs NB '~/Projects = WORK'
 check "NA: синхронизация с парой" na now
 check "NA: папки в хранилище переехали" sh -c "$(declare -f at keys); T='$T' here='$here'; keys NA | grep -q '^@WORK-app/q1' && keys NA | grep -q '^@WORK/q2' && ! keys NA | grep -q '^-Users-alice-work'"
@@ -855,7 +855,7 @@ chmod +x "$T/killer/rclone"
 mkdir -p "$T/killer/src/bin"; ln -s "$here/lib" "$T/killer/src/lib"   # sessync сам ставит Homebrew первым в PATH
 sed "s|^export PATH=\"|&$T/killer:|" "$here/bin/sessync" > "$T/killer/src/bin/sessync"; chmod +x "$T/killer/src/bin/sessync"
 for step in $(seq 1 ${STEPS:-40}); do
-  PB=bucket9i$step; mkdir -p "$T/s3/$PB"; cp -R "$T/s3/bucket9i/." "$T/s3/$PB/"
+  PB=movedi$step; mkdir -p "$T/s3/$PB"; cp -R "$T/s3/movedi/." "$T/s3/$PB/"
   for m in NA NB; do rm -rf "$T/$m"; cp -R "$T/${m}0" "$T/$m"; done
   pairs NA '~/work = WORK'; pairs NB '~/Projects = WORK'
   echo "$step" > "$T/kill"; (here="$T/killer/src"; na now) >/dev/null 2>&1; rc=$?
@@ -896,7 +896,11 @@ part() {  # part W L короче|равна|длиннее сразу|обры�
   [ "$how" = новая ] && { mv "$T/later$k" "$T/$c/projects/-home-bob-$L-app"; tell $c $U "/home/bob/$L/app" "$l"; }
   pairs $c "~/$L = WORK"
   [ "$how" = обрыв ] && (here="$T/cut"; db $c) >/dev/null 2>&1
-  db $c >/dev/null; da $a >/dev/null; db $c >/dev/null; da $a >/dev/null
+  db $c >/dev/null
+  # сразу, пока A не вернул свою версию: в хранилище уже обе
+  HOME=/Users/new ss $n now >/dev/null
+  for m in $c $n; do [ "$(txt $m ВеткаW)" -ge 1 ] && [ "$(txt $m ВеткаL)" -ge 1 ] || ok=0; done
+  da $a >/dev/null; db $c >/dev/null; da $a >/dev/null
   HOME=/Users/new ss $n now >/dev/null
   for m in $a $c $n; do [ "$(txt $m ВеткаW)" = 1 ] && [ "$(txt $m ВеткаL)" = 1 ] || ok=0; done
   check "$W → $L, вторая $size, $how: обе ветки на обоих Mac и в хранилище" test $ok = 1
@@ -919,6 +923,16 @@ for m in VA VB; do for t in A B; do
 done; done
 check "вложение с тем же содержимым — одно" test "$(keys VA | grep -c '/y\.txt')" = 1
 check "под прежними именами ничего не осталось" sh -c "$(declare -f at keys); T='$T' here='$here'; ! keys VA | grep -v '^@WORK'"
+# объединил третий Mac: у VE под новым именем уже другое вложение того же размера, что было его
+mkdir -p "$T/s3/attach3"; PB=attach3
+for m in VD VE VF; do mac $m; setconf $m attach3; done
+tell VD $U /Users/alice/work/app "общее"; tell VE $U /home/bob/Projects/app "общее"
+att VD -Users-alice-work-app x.txt "вложение A"; att VE -home-bob-Projects-app x.txt "вложение B"
+db VE >/dev/null; pairs VD '~/work = WORK'; da VD >/dev/null
+pairs VF '~/Projects = WORK'; db VF >/dev/null; db VF >/dev/null
+check "третий Mac: переезд за VE сделан" sh -c "$(declare -f at keys); T='$T' here='$here'; ! keys VF | grep -v '^@WORK'"
+db VE >/dev/null; db VE >/dev/null
+for t in A B; do check "третий Mac: VE: вложение $t цело" grep -rqF "вложение $t" "$T/VE/projects"; done
 
 echo "== Имена папок: Mac без пары, ошибка в config, обе стороны с одной сессией, корзина, длинные пути"
 mkdir -p "$T/s3/bucket10"; PB=bucket10
@@ -1208,6 +1222,19 @@ for step in 1 2 3 4; do
   ka forget $SK --now -y >/dev/null 2>&1
   check "обрыв №$step и сразу forget --now: в хранилище ничего" test -z "$(kept KA)$(keys KA)"
 done
+# оригинал остался без метки: forget --now находит и его
+PB=slimo; mkdir -p "$T/s3/$PB"; cp -R "$T/slimk0/." "$T/s3/$PB/"; rm -rf "$T/KA"; cp -R "$T/KA0" "$T/KA"; setconf KA $PB
+at KA 'rclone delete ss:slim'
+check "оригинал без метки: подготовлен" test "$(kept KA | grep -c "$SK")" = 1
+ka forget $SK --now -y >/dev/null 2>&1
+check "оригинал без метки: forget --now удаляет и его" test -z "$(kept KA)$(keys KA)"
+# в хранилище сессия под обоими именами, а здесь её нет: forget --now удаляет обе
+PB=slimt; mkdir -p "$T/s3/$PB"; rm -rf "$T/KA" "$T/KB"; mac KA; mac KB; mac KC; setconf KA $PB; setconf KB $PB
+tell KB $SK /home/bob/Projects/app "версия B"; kb now >/dev/null
+tell KA $SK /Users/alice/work/app "версия A, другая"; pairs KA '~/work = WORK'; ka now >/dev/null
+check "под обоими именами: подготовлено" test "$(keys KA | grep -c "$SK")" = 2
+pairs KC '~/Projects = WORK'; HOME=/home/bob ss KC forget $SK --now -y >/dev/null 2>&1
+check "под обоими именами: forget --now удаляет обе" test -z "$(keys KA)"
 # оригинал не удаляется — «насовсем» не сказано; следующая синхронизация доводит
 PB=slimf; mkdir -p "$T/s3/$PB"; cp -R "$T/slimk0/." "$T/s3/$PB/"; rm -rf "$T/KA"; cp -R "$T/KA0" "$T/KA"; pairs KA '~/work = WORK'; ka now >/dev/null
 mkdir -p "$T/refuse/src/bin"; ln -s "$here/lib" "$T/refuse/src/lib"
@@ -1233,6 +1260,7 @@ for other in облегчённая полная; do
   pairs KA '~/work = WORK'; ka now >/dev/null; [ $other = полная ] || ka slim run 5 >/dev/null
   pairs KB '~/Projects = WORK'; kb now >/dev/null; ka now >/dev/null; kb now >/dev/null; ka now >/dev/null
   check "под новым именем $other: прежних меток и оригиналов нет" sh -c "$(declare -f at kept); T='$T' here='$here'; kept KA | grep -q '@WORK-app/$SK' && ! kept KA | grep -q Projects"
+  [ $other = полная ] || check "под новым именем $other: прежний оригинал — в корзине" sh -c "$(declare -f at); T='$T' here='$here'; at KA 'rclone lsf -R --files-only ss:trash' | grep -q 'originals/.*Projects-app/$SK'"
   for m in KA KB; do for t in "строка A" "ещё A" "строка B"; do check "под новым именем $other: $m: «${t}» цела" grep -rqF "$t" "$T/$m/projects"; done; done
   check "под новым именем $other: forget --now" ka forget $SK --now -y
   check "под новым именем $other: оригиналов забытой нигде нет" sh -c "$(declare -f at); T='$T' here='$here'; ! at KA 'rclone lsf -R --files-only ss:originals; rclone lsf -R --files-only ss:slim; rclone lsf -R --files-only ss:trash' | grep -q '$SK'"
