@@ -67,6 +67,13 @@ and keeps its own lines written after L0 on top of it; while the session is open
 A file that is not the original at L0 goes the usual way. Originals older than a year are deleted
 by sessync; sessync original <id> brings one back.
 
+Folder names (--folders, storage format 5; lib/maps.py): a pair in the config, ~/work = WORK, makes the
+project folders under ~/work @WORK… in the storage, so another Mac can have them under ~/Projects. What
+was synced before moves once: here with a rename, in the storage with copies made there (originals and
+marks of slimmed files, tails, bases last) and only then deletions, like any others saved in the state
+first. If the same file is already under the new name, the copy that goes on from the other stays, a
+session that went two ways becomes a branch, and the storage's old object goes to the trash.
+
 --map=REMOTE:LOCAL: on a Mac with another user name, project folders (the first path component,
 named after the absolute path by Claude Code) under the storage's home prefix REMOTE are LOCAL here.
 
@@ -102,6 +109,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I: lib/ is not on the path
 import slim as slimmer  # noqa: E402
 import orig as archive  # noqa: E402
+import maps  # noqa: E402
 
 W = 4096                                             # signature window: the last 4 KB before a point
 QUIET = int(os.environ.get("SESSYNC_QUIET", 3600))   # a session "went quiet" — may be folded
@@ -554,6 +562,8 @@ class Engine:
         self.files = self.state.setdefault("files", {})
         self.pending = self.state.setdefault("pending", [])
         self.mr, self.ml = a.map.split(":", 1) if a.map else (None, None)
+        self.map = None                     # folder names shared by all Macs (lib/maps.py), storage format 5
+        self.skip, self.told = set(), set()  # files left for later (an open session, no place here)
         self.up = self.down = self.bup = self.bdown = 0
         self.nparts = 0
         self.gets, self.puts, self.conflicts = [], [], []
@@ -580,8 +590,24 @@ class Engine:
             return b + first[len(a):] + sep + rest
         return key
 
+    @staticmethod
+    def cut(key):
+        """A key → its project folder and the rest (a link right in the projects folder has a suffix)."""
+        top, sep, rest = key.partition("/")
+        if not sep and top.endswith(LINK):
+            return top[:-len(LINK)], LINK
+        return top, sep + rest
+
+    def here(self, key):
+        """A key of the storage → on this Mac; None — its folder has no place here."""
+        if not self.map:
+            return self.swap(key, self.mr, self.ml)
+        top, rest = self.cut(key)
+        top = self.map.to_local(top, lambda: self.remote_cwds(top))
+        return None if top is None else top + rest
+
     def path_of(self, key):
-        key = self.swap(key, self.mr, self.ml)
+        key = self.here(key)
         return os.path.join(self.root, key[:-len(LINK)] if key.endswith(LINK) else key)
 
     def inside(self, path):
@@ -606,6 +632,284 @@ class Engine:
             return False
         return True
 
+    # ---- folder names shared by all Macs (lib/maps.py) ----------------------------------------
+    def load_map(self):
+        """The storage's folder names with this Mac's pairs. A new pair is written to the storage
+        first, before anything is moved: other Macs then know which folder became which name."""
+        if not self.a.folders:
+            return
+        home = os.environ.get("HOME", "").rstrip("/")
+        pairs, bad = maps.read_pairs(self.a.config, home)
+        if bad:
+            raise Fail(bad[-1])
+        aliases = {}
+        for it in sorted(listing(self.a.folders), key=lambda it: (it.get("ModTime", ""), it["Path"])):
+            name, _, path = it["Path"].partition("/")
+            path = maps.alias_path(path)
+            if maps.NAME_RE.match(name) and path.startswith("/"):
+                aliases.setdefault(name, []).append(path)
+        d, new = os.path.join(self.work, "folders"), 0
+        for name, path in pairs.items():
+            path = maps.swap(path, home, self.a.canon)
+            if path not in aliases.get(name, []):
+                os.makedirs(os.path.join(d, name))
+                with open(os.path.join(d, name, maps.alias_name(path)), "w", encoding="utf-8") as f:
+                    f.write(self.host + "\n")
+                new += 1
+        if new:
+            rclone("copy", d, self.a.folders, "--no-check-dest")
+        try:
+            with open(self.a.map_out, encoding="utf-8") as f:
+                seen = json.load(f)["seen"]
+        except (OSError, ValueError, KeyError):
+            seen = None
+        self.map = maps.Map(home, self.a.canon, pairs, aliases, self.root, seen)
+        tops = sorted({self.cut(k)[0] for k in self.files})
+        self.map.learn([t for t in tops if self.map.to_local(t)])
+        self.map.tops.clear()     # what was not found without the storage is looked up again
+        for name in sorted(self.map.unplaced):
+            log(f"{name}: " + tx("its folder has another name on this Mac — not synced here (add a pair to the config)",
+                               "у его папки на этом Mac другое имя — здесь не синхронизируется (добавьте пару в config)"))
+
+    def remote_cwds(self, top):
+        """The working folders of a project folder that is only in the storage: read from the start of
+        its transcripts."""
+        out, n = [], 0
+        for key in sorted(k for k in self.rem if k.startswith(top + "/") and kind_of(k) == "log"):
+            rf = self.rem[key]
+            if rf.base is None or not rf.L:
+                continue
+            out += [p for p in maps.cwds_in(self.read_range(key, rf, 0, min(rf.L, maps.HEAD))) if p not in out]
+            n += 1
+            if out or n == 5:
+                break
+        return out
+
+    def map_ready(self, rem):
+        """Every project folder of the storage gets its place here. One without a place is left alone:
+        neither received nor taken for deleted."""
+        self.rem = rem
+        tops = {self.cut(k)[0] for k in rem} | {self.cut(k)[0] for k in self.files}
+        lost = {t for t in tops if self.map.to_local(t, lambda t=t: self.remote_cwds(t)) is None}
+        self.map.learn(sorted(tops - lost))
+        for t in sorted(lost - self.told):
+            if t[1:].partition("-")[0] in self.map.here:
+                log(f"{t}: " + tx("the path of this folder is not known — not synced on this Mac",
+                                 "путь этой папки не узнать — на этом Mac не синхронизируется"))
+        self.told |= lost
+        for d in (rem, self.files):
+            for k in [k for k in d if self.cut(k)[0] in lost]:
+                del d[k]
+
+    def proper(self, key):
+        """The key this file has now that its folder has a name. A named one never goes back."""
+        top, rest = self.cut(key)
+        new = self.map.to_key(self.map.to_local(top), lambda: maps.cwds_of(
+            os.path.join(self.root, self.map.to_local(top))) or self.remote_cwds(top))
+        return new + rest if new.startswith("@") or not top.startswith("@") else key
+
+    def settle_names(self, loc, rem, opened):
+        """Folders synced before they got a name (or a longer one) move to it: here, in this Mac's
+        state and in the storage. Every step can be repeated: an interrupted run is finished by the
+        next one, on any Mac. → the lists as they are now."""
+        renamed = {}
+        for key in list(self.files):
+            new = self.proper(key)
+            if new != key:
+                st = self.files.pop(key)
+                if not any(k in rem and rem[k].base is not None for k in (key, new)):
+                    continue   # not in the storage under either name: a new file, not a deleted one
+                if new not in self.files:
+                    if "s" in st:   # the storage gives a moved object a new time
+                        st["base"] = "self" if st.get("base") and st["base"] != "self" and st["base"][0] == st["s"] else None
+                    else:
+                        st["rmtime"] = None
+                    self.files[new] = renamed[new] = st
+        moved = self.move_here(opened)
+        there = self.move_there(rem, opened)
+        if moved or there:
+            self.save()
+            self.puts = []          # branches made meanwhile are in the new list
+            self.skip = set()
+            loc = self.local_files()
+        if there:
+            self.flush_pending()
+            rem = self.remote()
+        self.rem = rem
+        self.skip.update(key for key in rem if self.proper(key) != key)   # an open session: next time
+        for key in renamed:
+            if key not in rem or rem[key].base is None:
+                self.files.pop(key, None)
+        self.map.save(self.a.map_out)
+        return loc, rem
+
+    def move_here(self, opened):
+        """Project folders here that belong elsewhere on this Mac: ~/work of another Mac is ~/Projects."""
+        n, held = 0, set()
+        for top in sorted(os.listdir(self.root)):
+            src = os.path.join(self.root, top)
+            if os.path.islink(src) or not os.path.isdir(src):
+                continue
+            key = self.map.to_key(top)
+            new = self.map.to_local(key)
+            if new is None or new == top or not key.startswith("@"):
+                continue
+            for dp, dns, fns in os.walk(src):
+                rd = os.path.relpath(dp, self.root)
+                if self.a.skip_memory and "/" not in rd and "memory" in dns:
+                    dns.remove("memory")
+                for fn in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+                    p, rest = os.path.join(dp, fn), f"{rd}/{fn}"[len(top):]
+                    if ignored(fn):
+                        continue
+                    if sid_of(key + rest) in opened:
+                        held.add(sid_of(key + rest))
+                    elif self.absorb(key + rest, p, opened, True):
+                        n += 1
+            for dp, _, _ in os.walk(src, topdown=False):
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    pass
+            log(f"{top} → {new}: " + tx("the folder has a name now — its sessions moved", "у папки теперь есть имя — её сессии переехали"))
+        if held:
+            log(tx("open sessions move after they close: ", "открытые сессии переедут, когда закроются: ") + ", ".join(sorted(held)))
+        return n
+
+    def absorb(self, key, src, opened, gone):
+        """A file that turned out to be another copy of key takes its place here: the longer of the two
+        when one goes on from the other; a session that went two ways becomes a branch, anything else
+        a .conflictN next to it. gone — src itself is no longer needed. False — left for later."""
+        link = os.path.islink(src)
+        path = self.path_of(key + LINK if link else key)
+        if not self.inside(path) or (os.path.islink(path) and not link):
+            return False
+        if self.a.full and gone:
+            old, new = (os.path.join(self.a.full, os.path.relpath(p, self.root) + ".zst") for p in (src, path))
+            if os.path.exists(old) and not os.path.exists(new):
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                os.replace(old, new)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not os.path.lexists(path):
+            if gone:
+                os.rename(src, path)
+            else:
+                place_new(src, path)
+            return True
+        if link:
+            if not os.path.islink(path) or os.readlink(path) != os.readlink(src):
+                return False
+        elif not filecmp.cmp(src, path, shallow=False):
+            if sid_of(key) in opened:
+                return False
+            have, n = os.path.getsize(path), os.path.getsize(src)
+            c = common_lines(path, 0, have, src, 0, n) if kind_of(key) == "log" else 0
+            if c == have:
+                self.files.pop(key, None)
+                self.copy_over(src, path)
+            elif c < n:
+                self.files.pop(key, None)
+                self.keep_both(key, path, src, c, n)
+        if gone:
+            os.unlink(src)
+        return True
+
+    @staticmethod
+    def copy_over(src, path):
+        shutil.copy2(src, path + ".sessync.tmp")
+        os.replace(path + ".sessync.tmp", path)
+
+    def keep_both(self, key, path, src, c, n):
+        if c and fork_ok(key) and complete_end(src, n, 0) == n and talk([(src, 0, n)], c, n):
+            fid = fork_id(session_of(key), next(iter_lines([(src, 0, n)], c, n)))
+            if self.make_fork(key, [(src, 0, n)], c, n, fid):
+                return
+        copy = self.conflict_name(path)
+        self.copy_over(src, copy)
+        log(f"{key}: " + tx("two different versions; the other saved as ", "две разные версии; другая сохранена как ") + os.path.basename(copy))
+
+    def same_there(self, old, new, started):
+        """The new name already holds this very file: a move that broke off, or another Mac's."""
+        a, b = self.rem[old], self.rem[new]
+        if kind_of(old) != "log":
+            return a.base[0] == b.base[0]
+        if b.L < a.L or a.base[0] != b.base[0]:
+            return False
+        if {s.name for s in a.chain} <= {s.name for s in b.chain} and old in started:
+            return True
+        return sha(self.read_range(old, a, max(0, a.L - W), a.L)) == sha(self.read_range(new, b, max(0, a.L - W), a.L))
+
+    def move_there(self, rem, opened):
+        """Objects of the storage under a folder's old name go to the new one: copied inside the
+        storage (originals and marks of slimmed files, tails, bases last), and only then deleted."""
+        todo = {k: self.proper(k) for k in rem if rem[k].base is not None}
+        todo = {k: n for k, n in todo.items() if n != k}
+        if not todo:
+            return 0
+        started, copy, gone, merged = set(self.state.get("moving", [])), {}, [], []
+        for old, new in sorted(todo.items()):
+            if new not in rem or rem[new].base is None:
+                if new not in copy.values():   # two old names of one folder: the second goes next time
+                    copy[old] = new
+            elif self.same_there(old, new, started):
+                gone.append(old)
+            else:
+                merged.append(old)
+        self.state["moving"] = sorted(set(copy) | (started & set(todo)))
+        self.save()
+        marks = self.slim_marks()
+        jobs = {}
+        for old, new in copy.items():
+            a, b = old.partition("/"), new.partition("/")
+            if a[2] != b[2]:
+                raise Fail(tx("can't rename ", "не переименовать ") + old)
+            if old in marks:
+                date = marks[old][4]
+                jobs.setdefault((0, "o", self.a.originals, f"{date}/{a[0]}", f"{date}/{b[0]}"), []).extend(
+                    a[2] + x for x in archive.EXTS)
+                jobs.setdefault((1, "m", self.a.slim_marks, a[0], b[0]), []).append(f"{a[2]}/{marks[old][5]}")
+            for s in rem[old].segs:
+                jobs.setdefault((2, "s", self.rseg, a[0], b[0]), []).append(f"{a[2]}/{s.name}")
+            jobs.setdefault((3, "b", self.rbase, a[0], b[0]), []).append(a[2])
+        drop = []
+        for (step, kind, root, a, b), names in sorted(jobs.items()):
+            if kind == "o":
+                have = {it["Path"] for it in listing(f"{root}/{a}")}
+                names = [x for x in names if x in have]
+                if not names:
+                    continue
+            lst = os.path.join(self.work, "move.txt")
+            with open(lst, "w", encoding="utf-8") as f:
+                f.write("\n".join(names) + "\n")
+            rclone("copy", f"{root}/{a}", f"{root}/{b}", "--files-from-raw", lst, "--no-traverse")
+            drop += [[kind, f"{a}/{x}"] for x in names]
+        for old in gone:
+            drop += [["b", old]] + [["s", f"{old}/{s.name}"] for s in rem[old].segs]
+        self.pending += [x for x in drop if x not in self.pending]
+        done = []
+        for old in merged:
+            new, rf, tmp = todo[old], rem[old], os.path.join(self.work, "merge", str(len(done)))
+            os.makedirs(os.path.dirname(tmp), exist_ok=True)
+            here = self.path_of(new)
+            if kind_of(old) != "link":     # a link to somewhere else: the one under the new name stays
+                if sid_of(old) in opened or (new not in self.files and not os.path.lexists(here)):
+                    continue   # the version under the new name comes here first; the two meet next time
+                with open(tmp, "wb") as f:
+                    for path, off, cnt, _, _ in self.pieces(old, rf, 0, rf.L if kind_of(old) == "log" else rf.base[0]):
+                        cat(path, off, cnt, tmp + ".part")
+                        with open(tmp + ".part", "rb") as x:
+                            shutil.copyfileobj(x, f)
+                if not self.absorb(new, tmp, opened, False):
+                    continue
+            done.append(old)
+        if done:
+            self.to_trash(done, rem)
+        n = len(copy) + len(gone) + len(done)
+        if n:
+            log(tx("moved in the storage to the folder's name: ", "переехало в хранилище к имени папки: ") + str(n) + tx(" files", " файлов"))
+        self.state.pop("moving", None)
+        return n
+
     # ---- file lists ---------------------------------------------------------------------------
     @staticmethod
     def drop_leftover(p):
@@ -623,6 +927,14 @@ class Engine:
             pre = "" if rd == "." else rd + "/"
             if self.a.skip_memory and rd != "." and "/" not in rd and "memory" in dns:
                 dns.remove("memory")  # each Mac has its own project memory
+            top = rd.split("/")[0]
+            moved = None
+            if self.map and rd != ".":
+                moved = self.map.to_key(top)
+                away = self.map.to_local(moved) != top   # not moved to its place yet: an open session
+                if away and not moved.startswith("@") and rd == top:
+                    log(f"{top}: " + tx("named like the storage's home folder — not synced on this Mac",
+                                       "назван как домашняя папка хранилища — на этом Mac не синхронизируется"))
             for fn in dns + fns:
                 if ignored(fn):
                     if fn.endswith(".sessync.tmp"):
@@ -642,7 +954,16 @@ class Engine:
                         if fn in dns:
                             dns.remove(fn)
                     continue
-                key = self.swap(key, self.ml, self.mr)
+                if moved is not None:
+                    key = moved + key[len(top):]
+                    if away:
+                        if key.startswith("@"):
+                            self.skip.update((key, key + LINK))
+                        continue
+                elif self.map:
+                    key = self.map.to_key(fn)
+                else:
+                    key = self.swap(key, self.ml, self.mr)
                 if stat.S_ISLNK(st.st_mode):
                     t = os.readlink(p)
                     res[key + LINK] = Local("link", p, len(os.fsencode(t)), st.st_mtime_ns, t)
@@ -668,6 +989,8 @@ class Engine:
                 rem.setdefault(rel, RFile()).segs.append(s)
         for rf in rem.values():
             rf.finish()
+        if self.map:
+            self.map_ready(rem)
         return rem
 
     def pieces(self, key, rf, a, b):
@@ -698,9 +1021,9 @@ class Engine:
     def flush_pending(self):
         """Deletions decided earlier (folded tails, deleted files): bases first, then tails.
         They are saved in the state before deleting — an interrupted run finishes them next time."""
-        for kind, root in (("b", self.rbase), ("s", self.rseg)):
+        for kind, root in (("b", self.rbase), ("s", self.rseg), ("m", self.a.slim_marks), ("o", self.a.originals)):
             names = [p for k, p in self.pending if k == kind]
-            if not names:
+            if not names or not root:
                 continue
             lst = os.path.join(self.work, f"delete-{kind}.txt")
             with open(lst, "w", encoding="utf-8") as f:
@@ -997,15 +1320,24 @@ class Engine:
             t0 = time.time()
             while self.a.wait_closed in self.open_now() and time.time() - t0 < 30:
                 time.sleep(0.5)
-        loc = self.local_files()
-        rem = self.rem = self.remote()
+        self.load_map()
+        if self.map:   # the storage first: which folder is which is known from it
+            rem = self.remote()
+            loc = self.local_files()
+        else:
+            loc = self.local_files()
+            rem = self.rem = self.remote()
         opened = self.opened = self.open_now() | set(self.a.open)
+        if self.map:
+            loc, rem = self.settle_names(loc, rem, opened)
         known = len(self.files)
         forget = self.forget_marks(opened)
         self.marks = self.slim_marks()
 
         for key in sorted(set(loc) | set(rem) | set(self.files)):
             st, l, rf = self.files.get(key), loc.get(key), rem.get(key)
+            if key in self.skip:
+                continue
             sid = sid_of(key)
             if sid in forget:
                 if sid not in opened:  # while it is open, nothing of it changes, nothing is sent
@@ -1135,7 +1467,7 @@ class Engine:
             except FileNotFoundError:
                 pass
             # empty folders of the session (<id>/subagents/) go with it
-            d, top = os.path.dirname(path), os.path.join(self.root, key.split("/")[0])
+            d, top = os.path.dirname(path), os.path.join(self.root, os.path.relpath(path, self.root).split("/")[0])
             while d != top and d.startswith(top + os.sep):
                 try:
                     os.rmdir(d)
@@ -1153,8 +1485,9 @@ class Engine:
                 subprocess.run(["rclone", "deletefile", orig], capture_output=True)
             rclone("deletefile", f"{self.a.slim_marks}/{key}/{name}")
         for key in set(self.forget_slim) | set(self.forget_here):
-            if self.a.full and os.path.exists(os.path.join(self.a.full, key + ".zst")):
-                os.remove(os.path.join(self.a.full, key + ".zst"))
+            full = (self.here(key) if self.map else key) + ".zst"
+            if self.a.full and os.path.exists(os.path.join(self.a.full, full)):
+                os.remove(os.path.join(self.a.full, full))
         now = [sid for sid, kind in self.forgot if kind == "now"]
         if now and self.a.trash:
             # "now": its copies in the trash of every day go too — the base, the tails, the session's
@@ -1332,7 +1665,7 @@ class Engine:
         if not self.a.full:
             return
         try:
-            archive.text_copy_of(path, end, os.path.join(self.a.full, key + ".zst"))
+            archive.text_copy_of(path, end, os.path.join(self.a.full, (self.here(key) if self.map else key) + ".zst"))
         except (OSError, EOFError) as e:
             log(f"{key}: " + tx("no text copy for the search: ", "нет копии текста для поиска: ") + str(e))
 
@@ -1913,7 +2246,12 @@ def cmd_ahead(a):
     Prints "ahead<TAB><that Mac, if known>", or nothing."""
     deadline = time.time() + 6
     mr, ml = a.map.split(":", 1) if a.map else (None, None)
-    key = Engine.swap(a.key, ml, mr)
+    names = maps.Map.load(a.names) if a.names else None
+    if names:
+        top, sep, rest = a.key.partition("/")
+        key = names.to_key(top) + sep + rest
+    else:
+        key = Engine.swap(a.key, ml, mr)
     if unsafe(key) or not key.endswith(".jsonl"):
         return 0
     try:
@@ -2113,9 +2451,10 @@ def cmd_forget_local(a):
             rm(os.path.join(d, sid + ".txt"))
     hist = os.path.realpath(os.path.join(cfg, "history.jsonl"))
     gone = drop_lines(hist, {sid})
+    names = maps.Map.load(a.names) if a.names else None
     if a.keep and gone:
         with open(a.keep, "ab") as f:
-            f.write(b"".join(project_to(x, a.home or "", a.canon or "") for x in gone))
+            f.write(b"".join(names.line_key(x) if names else project_to(x, a.home or "", a.canon or "") for x in gone))
     hashes = set()
     for line in gone:
         try:
@@ -2147,11 +2486,12 @@ def cmd_put_prompts(a):
     all by time, project folders from under the storage's home (--canon) to under this one (--home).
     Prints how many came back."""
     hist = os.path.realpath(os.path.join(a.config, "history.jsonl"))
+    names = maps.Map.load(a.names) if a.names else None
     new = []
     for p in a.files:
         with open(p, "rb") as f:
-            new += [project_to(x if x.endswith(b"\n") else x + b"\n", a.canon, a.home)
-                    for x in f.read().splitlines(True) if x.strip()]
+            lines = [x if x.endswith(b"\n") else x + b"\n" for x in f.read().splitlines(True) if x.strip()]
+        new += [names.line_local(x) if names else project_to(x, a.canon, a.home) for x in lines]
     try:
         with open(hist, "rb") as f:
             data = f.read()
@@ -2194,14 +2534,22 @@ def cmd_original(a):
     With --text (sessync slim index): only the text copies for the search, for every slimmed file
     here that has none."""
     found = 0
+    names = maps.Map.load(a.names) if a.names else None
     for it in listing(a.marks):
         key, _, name = it["Path"].rpartition("/")
         m = MARK_RE.match(name)
         if not key or not m or unsafe(key):
             continue
         if a.text:
-            txt = os.path.join(a.text, key + ".zst")
-            if os.path.exists(txt) or not os.path.exists(os.path.join(a.local, key)):
+            here = key
+            if names:
+                top, sep, rest = key.partition("/")
+                top = names.to_local(names.to_key(names.to_local(top)) if top[:1] != "@" else top)
+                if top is None:
+                    continue
+                here = top + sep + rest
+            txt = os.path.join(a.text, here + ".zst")
+            if os.path.exists(txt) or not os.path.exists(os.path.join(a.local, here)):
                 continue
             os.makedirs(a.out, exist_ok=True)
             got = fetch_original(a, key, m[5], os.path.join(a.out, "orig"))
@@ -2249,6 +2597,10 @@ def main():
     s.add_argument("--sessions")
     s.add_argument("--max-delete", type=int, default=50)
     s.add_argument("--map", metavar="REMOTE:LOCAL")  # with "=": the names start with "-"
+    s.add_argument("--folders", metavar="REMOTE")   # storage format 5: folders with names, REMOTE/<NAME>/<path>
+    s.add_argument("--config", metavar="FILE")      # this Mac's pairs (~/work = WORK)
+    s.add_argument("--canon", metavar="DIR")        # the storage's home folder
+    s.add_argument("--map-out", metavar="FILE")     # the names as they are here, for the offline commands
     s.add_argument("--deleted-out")
     s.add_argument("--open", action="append", default=[], metavar="SESSION")  # open, even if not registered yet
     s.add_argument("--wait-closed", metavar="SESSION")   # wait (30 s at most) until it is closed
@@ -2276,6 +2628,7 @@ def main():
     k.add_argument("--key", required=True)  # given as --key=…: project folders start with "-"
     k.add_argument("--host", required=True)
     k.add_argument("--map", metavar="REMOTE:LOCAL")
+    k.add_argument("--names", metavar="FILE")
     k.add_argument("--log")
     f = sub.add_parser("fetch")
     for name in ("base", "segdir", "out"):
@@ -2300,12 +2653,14 @@ def main():
     g.add_argument("--keep")
     g.add_argument("--home")
     g.add_argument("--canon")
+    g.add_argument("--names", metavar="FILE")
     g.add_argument("--log")
     r = sub.add_parser("put-prompts")
     r.add_argument("files", nargs="+")
     r.add_argument("--config", required=True)
     r.add_argument("--home", required=True)
     r.add_argument("--canon", required=True)
+    r.add_argument("--names", metavar="FILE")
     r.add_argument("--log")
     o2 = sub.add_parser("original")
     o2.add_argument("sid", nargs="?")
@@ -2313,6 +2668,7 @@ def main():
     o2.add_argument("--originals", required=True)
     o2.add_argument("--out", required=True)
     o2.add_argument("--text")      # text copies of every slimmed file here into this folder
+    o2.add_argument("--names", metavar="FILE")
     o2.add_argument("--local")     # the projects folder here (with --text)
     o2.add_argument("--log")
     a = ap.parse_args()

@@ -752,6 +752,126 @@ check "в хранилище — имена по домашней папке х�
 check "поиск на V: путь проекта — свой" sh -c "$(declare -f ss); T='$T' here='$here'; HOME=/home/bob ss V find путь | grep -q '~/work/app'"
 check "status на V называет пересчёт папок" sh -c "$(declare -f ss); T='$T' here='$here'; HOME=/home/bob ss V status | grep -q '/Users/alice в хранилище = /home/bob'"
 
+echo "== Один проект в разных папках: ~/work и ~/Projects под одним именем"
+mkdir -p "$T/s3/bucket8"
+pairs() { local m=$1; shift; setconf "$m" "${PB:-bucket8}"; printf '%s\n' "$@" >> "$T/$m/config/sessync/config"; }
+ma() { HOME=/Users/alice ss MA "$@"; }     # ~/work
+mb() { HOME=/home/bob ss MB "$@"; }        # ~/Projects, другая домашняя папка
+tell() {  # tell Mac id папка текст — реплика в сессии, папка названа, как её называет Claude Code
+  local f="$T/$1/projects/$(printf %s "$3" | sed 's/[^A-Za-z0-9]/-/g')/$2.jsonl"
+  mkdir -p "$(dirname "$f")"
+  printf '{"type":"user","message":{"role":"user","content":"%s"},"cwd":"%s","timestamp":"2026-10-10T10:00:00Z","sessionId":"%s"}\n' \
+    "$4" "$3" "$2" >> "$f"
+}
+keys() { at "$1" "rclone lsf -R --files-only ss:projects" | sort; }   # что лежит в хранилище
+tree() { (cd "$T/$1/projects" && find . -type f | sort | while read -r f; do cksum "$f"; done); }
+none() { [ -z "$(find "$T/$1/projects" -path "$2" 2>/dev/null)" ]; }
+for m in MA MB; do mac $m; done
+pairs MA '~/work = WORK' '~/work/site=SITE'
+pairs MB '~/Projects = WORK' '~/www = SITE'
+tell MA p1 /Users/alice/work/app "из work"
+tell MA p2 /Users/alice/work/site/blog "из site"
+tell MA p3 /Users/alice/work-old "сосед work"
+tell MA p4 /Users/alice/other "без имени"
+echo '{"display":"промпт A","timestamp":1,"project":"/Users/alice/work/app"}' > "$T/MA/history.jsonl"
+check "MA: синхронизация" ma now
+check "MB: синхронизация" mb now
+check "формат хранилища — 5" sh -c "$(declare -f at); T='$T' here='$here'; at MA 'rclone cat ssk:keycheck' | grep -qx 'format 5'"
+check "MB: сессия из ~/work — в ~/Projects" test -f "$T/MB/projects/-home-bob-Projects-app/p1.jsonl"
+check "MB: длиннейшая папка выигрывает: ~/work/site → ~/www" test -f "$T/MB/projects/-home-bob-www-blog/p2.jsonl"
+check "MB: ~/work-old — не внутри ~/work" test -f "$T/MB/projects/-home-bob-work-old/p3.jsonl"
+check "MB: папка без имени — по домашней папке" test -f "$T/MB/projects/-home-bob-other/p4.jsonl"
+check "MB: содержимое сессии не меняется" contains "$T/MB/projects/-home-bob-Projects-app/p1.jsonl" '"cwd":"/Users/alice/work/app"'
+check "MB: история промптов — свой путь" contains "$T/MB/history.jsonl" '"project":"/home/bob/Projects/app"'
+check "MB: поиск называет папку этого Mac" sh -c "$(declare -f ss); T='$T' here='$here'; HOME=/home/bob ss MB find 'из work' | grep -q '~/Projects/app'"
+check "MB: status называет имена папок" sh -c "$(declare -f ss); T='$T' here='$here'; HOME=/home/bob ss MB status | grep -q 'Projects = WORK'"
+check "в хранилище — имена, а не пути" sh -c "$(declare -f at keys); T='$T' here='$here'; keys MA | grep -q '^@WORK-app/' && keys MA | grep -q '^@SITE-blog/' && ! keys MA | grep -q 'work-app\|Projects'"
+tell MB p1 /home/bob/Projects/app "ответ B"
+tell MB p5 /home/bob/Projects/new "новый у B"
+echo '{"display":"промпт B","timestamp":2,"project":"/home/bob/Projects/new"}' >> "$T/MB/history.jsonl"
+check "MB: отправка" mb now
+check "MA: получение" ma now
+check "MA: продолжение пришло в ту же сессию" contains "$T/MA/projects/-Users-alice-work-app/p1.jsonl" "ответ B"
+check "MA: новый проект — в ~/work" test -f "$T/MA/projects/-Users-alice-work-new/p5.jsonl"
+check "MA: промпт B — свой путь" contains "$T/MA/history.jsonl" '"project":"/Users/alice/work/new"'
+check "MA: промпт A один и прежний" test "$(grep -c 'промпт A' "$T/MA/history.jsonl")" = 1
+check "MA: чужих папок нет" sh -c "$(declare -f none); T='$T'; none MA '*Projects*' && none MA '*@*' && none MA '*bob*'"
+a1=$(tree MA) b1=$(tree MB) s1=$(keys MA)
+ma now >/dev/null; mb now >/dev/null; ma now >/dev/null
+check "повторный запуск ничего не меняет" test "$a1$b1$s1" = "$(tree MA)$(tree MB)$(keys MA)"
+
+echo "== Имена папок: переезд того, что уже лежит в хранилище"
+mkdir -p "$T/s3/bucket9"; PB=bucket9
+na() { HOME=/Users/alice ss NA "$@"; }
+nb() { HOME=/home/bob ss NB "$@"; }
+for m in NA NB; do mac $m; setconf $m bucket9; done
+tell NA q1 /Users/alice/work/app "старая A"
+tell NA q2 /Users/alice/work "сама папка"
+tell NB q3 /home/bob/Projects/app "старая B"
+echo '{"display":"промпт A","timestamp":1,"project":"/Users/alice/work/app"}' > "$T/NA/history.jsonl"
+echo '{"display":"промпт B","timestamp":2,"project":"/home/bob/Projects/app"}' > "$T/NB/history.jsonl"
+na now >/dev/null; nb now >/dev/null; na now >/dev/null
+tell NA q1 /Users/alice/work/app "хвост A"; na now >/dev/null   # в хранилище — основа и хвост
+check "без пар формат прежний" sh -c "$(declare -f at); T='$T' here='$here'; at NA 'rclone cat ssk:keycheck' | grep -qx 'format 3'"
+check "без пар путь — в имени папки, как раньше" sh -c "$(declare -f at keys); T='$T' here='$here'; keys NA | grep -q '^-Users-alice-work-app/q1' && ! keys NA | grep -q '^@'"
+check "без пар нет ни карты, ни папки имён в хранилище" sh -c "$(declare -f at); T='$T' here='$here'; [ ! -e '$T/NA/state/sessync/map.json' ] && ! at NA 'rclone lsf ss:' | grep -q folders"
+cp -R "$T/s3/bucket9" "$T/s3/bucket9i"; for m in NA NB; do cp -R "$T/$m" "$T/${m}0"; done   # для обрыва
+pairs NA '~/work = WORK'; pairs NB '~/Projects = WORK'
+check "NA: синхронизация с парой" na now
+check "NA: папки в хранилище переехали" sh -c "$(declare -f at keys); T='$T' here='$here'; keys NA | grep -q '^@WORK-app/q1' && keys NA | grep -q '^@WORK/q2' && ! keys NA | grep -q '^-Users-alice-work'"
+check "NA: свои папки на месте" test -f "$T/NA/projects/-Users-alice-work-app/q1.jsonl"
+check "NB: синхронизация с парой" nb now
+check "NA: ещё раз" na now
+check "NB: ещё раз" nb now
+check "NB: старая сессия A — в ~/Projects, с хвостом" contains "$T/NB/projects/-home-bob-Projects-app/q1.jsonl" "хвост A"
+check "NA: старая сессия B — в ~/work" test -f "$T/NA/projects/-Users-alice-work-app/q3.jsonl"
+check "NB: папка с самим именем" test -f "$T/NB/projects/-home-bob-Projects/q2.jsonl"
+stored() { at "$1" "rclone lsf -R --files-only --format pst ss:projects; rclone lsf -R --files-only --format pst ss:seg" | sort; }
+one() { [ "$(find "$T/$1/projects" -name '*.jsonl' | wc -l | tr -d ' ')" = 3 ]; }
+check "NA: три сессии, дублей нет" one NA
+check "NB: три сессии, дублей нет" one NB
+check "в хранилище — по одному файлу на сессию" sh -c "$(declare -f at keys); T='$T' here='$here'; [ \$(keys NA | grep -c jsonl) = 3 ] && ! keys NA | grep -v '^@WORK'"
+check "NB: промпты — свои пути, без повторов" sh -c "[ \$(wc -l < '$T/NB/history.jsonl') = 2 ] && [ \$(grep -c /home/bob/Projects/app '$T/NB/history.jsonl') = 2 ]"
+check "расхождений нет" test ! -s "$(stf NA forks)" -a ! -s "$(stf NB forks)"
+a1=$(tree NA) b1=$(tree NB) s1=$(keys NA) o1=$(stored NA)
+na now >/dev/null; nb now >/dev/null
+check "повторный запуск ничего не меняет" test "$a1$b1$s1$o1" = "$(tree NA)$(tree NB)$(keys NA)$(stored NA)"
+check "NA: журнал после повтора без ошибок" absent "$(stf NA log.txt)" "Traceback"
+tell NB q1 /home/bob/Projects/app "продолжение B"; nb now >/dev/null; na now >/dev/null
+check "NA: продолжение B дошло после переезда" contains "$T/NA/projects/-Users-alice-work-app/q1.jsonl" "продолжение B"
+
+echo "== Имена папок: переезд, оборванный на полпути"
+# rclone, который после N-й записи в хранилище убивает того, кто его позвал
+mkdir -p "$T/killer"; real=$(command -v rclone)
+cat > "$T/killer/rclone" <<EOF
+#!/bin/bash
+"$real" "\$@"; rc=\$?
+case "\$1" in copy|copyto|move|moveto|delete|deletefile|rcat|purge) ;; *) exit \$rc ;; esac
+n=\$(cat "$T/kill" 2>/dev/null); [ -n "\$n" ] || exit \$rc
+n=\$((n - 1)); if [ \$n -gt 0 ]; then echo \$n > "$T/kill"; exit \$rc; fi
+rm -f "$T/kill"; kill -9 \$PPID; exit 1
+EOF
+chmod +x "$T/killer/rclone"
+mkdir -p "$T/killer/src/bin"; ln -s "$here/lib" "$T/killer/src/lib"   # sessync сам ставит Homebrew первым в PATH
+sed "s|^export PATH=\"|&$T/killer:|" "$here/bin/sessync" > "$T/killer/src/bin/sessync"; chmod +x "$T/killer/src/bin/sessync"
+for step in $(seq 1 ${STEPS:-40}); do
+  PB=bucket9i$step; mkdir -p "$T/s3/$PB"; cp -R "$T/s3/bucket9i/." "$T/s3/$PB/"
+  for m in NA NB; do rm -rf "$T/$m"; cp -R "$T/${m}0" "$T/$m"; done
+  pairs NA '~/work = WORK'; pairs NB '~/Projects = WORK'
+  echo "$step" > "$T/kill"; (here="$T/killer/src"; na now) >/dev/null 2>&1; rc=$?
+  left=$(cat "$T/kill" 2>/dev/null)
+  rm -f "$T/kill"; na now >/dev/null; nb now >/dev/null; na now >/dev/null; nb now >/dev/null
+  ok=1; one NA && one NB || ok=0
+  for t in "старая A" "хвост A" "старая B" "сама папка"; do
+    for m in NA NB; do [ "$(grep -rhF "$t" "$T/$m/projects" | wc -l | tr -d ' ')" = 1 ] || ok=0; done
+  done
+  [ "$(keys NA | grep -c jsonl)" = 3 ] && ! keys NA | grep -qv '^@WORK' || ok=0
+  [ ! -s "$(stf NA forks)" ] && [ ! -s "$(stf NB forks)" ] || ok=0
+  check "обрыв после записи в хранилище №$step (код $rc): всё цело, без дублей" test $ok = 1
+  [ -z "$left" ] || break   # до конца дошло без обрыва
+done
+check "обрывы проверены до самого конца переезда" test -n "$left"
+
 echo "== Хранилище rclone: любое, что понимает rclone"
 for m in W X; do mac $m; printf 'STORAGE=rclone\nREMOTE=%s\n' "$T/rclone-remote/sessync" > "$T/$m/config/sessync/config"; done
 mkdir -p "$T/rclone-remote"

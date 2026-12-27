@@ -56,6 +56,11 @@ HOME = str(Path.home()).rstrip("/")
 # The storage's home folder (sessync writes it): another user name on another Mac — the folders
 # recorded in transcripts are under it, and here they are under HOME
 CANON = (os.environ.get("SESSYNC_HOME_CANON") or HOME).rstrip("/")
+MAP = None   # folder names shared by all Macs (maps.py): saved by the last sync
+if os.path.isfile(os.environ.get("SESSYNC_MAP") or ""):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # run with -I
+    import maps
+    MAP = maps.Map.load(os.environ["SESSYNC_MAP"])
 TTY = sys.stdout.isatty()
 RU = os.environ.get("SESSYNC_LANG") == "ru"
 
@@ -284,8 +289,10 @@ def snippet(path, term, rg, raw):
     return flat(s)
 
 
-def here(p):
-    """A folder recorded on a Mac with the storage's home → the same folder on this Mac."""
+def here(p, top):
+    """A folder recorded on another Mac → the same folder on this one; top — its project folder here."""
+    if p and MAP:
+        return MAP.folder(p, top)
     if p and CANON != HOME and (p == CANON or p.startswith(CANON + "/")):
         return HOME + p[len(CANON):]
     return p
@@ -348,7 +355,7 @@ def main():
         name = hide(clean(m.get("title") or m.get("first") or ""))
         if len(name) > 90:
             name = name[:89] + "…"
-        cwd = here(m.get("cwd"))
+        cwd = here(m.get("cwd"), k.split("/")[0])
         print(c("1", last.strftime("%Y-%m-%d %H:%M")) + "  " + c("36", hide(clean(short(cwd)))) + "  " + name)
         if hit:
             sn = hide(clean(snippet(hit, a.terms[0], rg, a.raw)))

@@ -32,8 +32,12 @@ CHECK_TEXT="cc-sync key check v1"   # never changes: every version compares the 
 # 4: sessync slim — old transcripts are replaced by lighter copies (marks slim/<file>/…, originals
 # originals/<date>/<file>.zst or .xz). Raised only by a Mac that slims: a 3.x version would take a slimmed
 # transcript for a damaged one. A storage nobody slims stays at 3, so older versions go on working
+# 5: folder names (~/work = WORK in the config) — project folders under such a folder are @WORK… (the
+# names' folders: folders/<NAME>/<path>). Raised only by a Mac with a pair: a 3.2 version would take the
+# moved sessions for deleted ones and their new names for project folders. Without pairs nothing changes
 FORMAT=3
 FORMAT_SLIM=4
+FORMAT_MAP=5
 # Hooks and the loop start without a profile; /usr/sbin — scutil and ioreg for host_id: without them
 # this Mac's history file would get a second name
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -50,6 +54,8 @@ if [ -f "$conf" ]; then
     esac
   done < <(grep -E '^[A-Z_]+=' "$conf")
 fi
+# Folder names: lines "~/work = WORK" (lib/maps.py); versions before 3.3 pass them by
+mapped() { grep -qE '^[[:space:]]*[~/]' "$conf" 2>/dev/null; }
 [ -n "$STORAGE" ] || { if [ -n "$REMOTE" ]; then STORAGE=rclone; else STORAGE=s3; fi; }
 
 # Interface language: SESSYNC_LANG, LANGUAGE in the config, the locale, the macOS language. en | ru
@@ -187,8 +193,15 @@ enc() { printf '%s' "${1%/}" | sed 's/[^A-Za-z0-9]/-/g'; }
 # folders of Macs with another user name (another home) are renamed on the way in and out
 STORE_FORMAT=""   # the storage's format, read by check_key
 check_key() {
-  local c f h want=$FORMAT
+  local c f h bad want=$FORMAT
   slimming && [ -z "$SLIM_DRY" ] && want=$FORMAT_SLIM   # a dry run only reads
+  if mapped; then
+    want=$FORMAT_MAP
+    if ! bad=$("$PY" -I "$LIB/maps.py" check "$conf" 2>>"$logf"); then
+      set_error "$(t "a folder name in the config is wrong" "ошибка в имени папки в config"): $(printf '%s\n' "$bad" | tail -1)"
+      return 1
+    fi
+  fi
   if rclone lsf "$R/v1-check/" 2>/dev/null | grep -q .; then
     c=$(rclone cat ssk:keycheck 2>/dev/null)
     if [ "${c%%$'\n'*}" != "$CHECK_TEXT" ]; then
@@ -199,7 +212,7 @@ check_key() {
     f=$(printf '%s\n' "$c" | sed -n 's/^format \([0-9][0-9]*\)$/\1/p')
     f=${f:-1}
     h=$(printf '%s\n' "$c" | sed -n 's/^home \(\/.*\)$/\1/p' | head -1)
-    if [ "$f" -gt "$FORMAT_SLIM" ]; then
+    if [ "$f" -gt "$FORMAT_MAP" ]; then
       set_error "$(t "the storage is in a newer format than this version — update sessync" \
         "хранилище в формате новее этой версии — обновите sessync")"
       return 1
@@ -226,11 +239,12 @@ check_key() {
         "в хранилище есть данные без контрольного файла — проверьте вручную")"
       return 1
     fi
-    h=${HOME%/}
-    printf '%s\nformat %s\nhome %s\n' "$CHECK_TEXT" "$FORMAT" "$h" | rclone rcat ssk:keycheck 2>>"$logf" \
+    h=${HOME%/} f=$FORMAT
+    mapped && f=$FORMAT_MAP
+    printf '%s\nformat %s\nhome %s\n' "$CHECK_TEXT" "$f" "$h" | rclone rcat ssk:keycheck 2>>"$logf" \
       || { set_error "$(t "could not write to the storage" "не удалось записать в хранилище")"; return 1; }
     log "$(t "empty storage — check file written" "хранилище пустое — записан контрольный файл пароля")"
-    STORE_FORMAT=$FORMAT
+    STORE_FORMAT=$f
   fi
   HOME_CANON=$h
   printf '%s\n' "$h" > "$st/home"   # for find and restore, which work offline
@@ -242,6 +256,7 @@ canon_home() { head -1 "$st/home" 2>/dev/null || echo "${HOME%/}"; }
 # Project folder name in the storage → on this Mac (another user name — another home prefix)
 local_key() {
   local rh lh first rest
+  if [ -f "$st/map.json" ]; then "$PY" -I "$LIB/maps.py" local "$st/map.json" "$1" 2>>"$logf"; return; fi
   rh=$(enc "$(canon_home)") lh=$(enc "$HOME")
   first=${1%%/*} rest=${1#"$first"}
   if [ "$rh" != "$lh" ] && { [ "$first" = "$rh" ] || [ "${first#"$rh"-}" != "$first" ]; }; then
@@ -338,9 +353,14 @@ merge_history() {
   fi
   # Forgotten sessions (sessync forget): their prompts are never sent, and leave this Mac's own file.
   # Asked for here but still open: not sent, but kept until the session closes (forget --cancel)
-  "$PY" -I - "$cfg/history.jsonl" "$hd" "$HOST" "$HOME_CANON" "$HOME" "$st/forgotten-all" "$st/forget" <<'PY' || return 1
+  "$PY" -I - "$cfg/history.jsonl" "$hd" "$HOST" "$HOME_CANON" "$HOME" "$st/forgotten-all" "$st/forget" "$st/map.json" "$LIB" <<'PY' || return 1
 import glob, json, os, sys
-local, hd, me, canon, home, gone_f, hold_d = sys.argv[1:8]
+local, hd, me, canon, home, gone_f, hold_d, map_f, lib = sys.argv[1:10]
+names = None   # folder names shared by all Macs (lib/maps.py)
+if os.path.exists(map_f):
+    sys.path.insert(0, lib)
+    import maps
+    names = maps.Map.load(map_f)
 canon, home = canon.rstrip("/"), home.rstrip("/")
 def sid(l):
     if '"sessionId"' not in l:
@@ -383,13 +403,13 @@ if gone:
         os.replace(own + ".sessync.tmp", own)
 known = set()
 for p in glob.glob(os.path.join(hd, "*.jsonl")):
-    known.update(lines(p))
+    known.update(names.text_key(l) for l in lines(p)) if names else known.update(lines(p))
 try:  # whole lines only: Claude Code may be writing the last one right now
     with open(local, encoding="utf-8") as f:
         data = f.read()
 except FileNotFoundError:
     data = ""
-mine = [conv(l, home, canon) for l in data[:data.rfind("\n") + 1].split("\n") if l.strip()]
+mine = [names.text_key(l) if names else conv(l, home, canon) for l in data[:data.rfind("\n") + 1].split("\n") if l.strip()]
 new = [l for l in dict.fromkeys(mine) if l not in known and sid(l) not in gone | hold]
 if new:
     with open(own, "ab") as f:
@@ -408,9 +428,14 @@ PY
   # Other Macs' lines join this Mac's (no repeats), all by time; forgotten sessions' prompts go. The
   # file is read again right before it is replaced, so a prompt an open session wrote meanwhile is
   # not lost
-  "$PY" -I - "$cfg/history.jsonl" "$hd" "$HOST" "$HOME_CANON" "$HOME" "$st/forgotten-all" <<'PY' || return 1
+  "$PY" -I - "$cfg/history.jsonl" "$hd" "$HOST" "$HOME_CANON" "$HOME" "$st/forgotten-all" "$st/map.json" "$LIB" <<'PY' || return 1
 import glob, json, os, sys
-local, hd, me, canon, home, gone_f = sys.argv[1:7]
+local, hd, me, canon, home, gone_f, map_f, lib = sys.argv[1:9]
+names = None   # folder names shared by all Macs (lib/maps.py)
+if os.path.exists(map_f):
+    sys.path.insert(0, lib)
+    import maps
+    names = maps.Map.load(map_f)
 canon, home = canon.rstrip("/"), home.rstrip("/")
 def sid(l):
     if '"sessionId"' not in l:
@@ -439,15 +464,24 @@ def lines(p):
     except FileNotFoundError:
         return []
 gone = set(lines(gone_f))
-here = lines(local)
+def read():
+    return [names.text_local(l) for l in lines(local)] if names else lines(local)
+here = read()
 have = set(here)
-drop = bool(gone) and any(sid(l) in gone for l in here)
+if names:
+    have.update(names.text_key(l) for l in here)
+drop = bool(gone) and any(sid(l) in gone for l in here) or here != lines(local)
 extra = []
 for p in sorted(glob.glob(os.path.join(hd, "*.jsonl"))):
     if os.path.basename(p) == me + ".jsonl":
         continue
     for l in lines(p):
-        l = conv(l, canon, home)
+        if names:
+            if names.text_key(l) in have:
+                continue
+            l = names.text_local(l)
+        else:
+            l = conv(l, canon, home)
         if l not in have and sid(l) not in gone:
             have.add(l)
             extra.append(l)
@@ -457,7 +491,7 @@ if extra or drop:
             return float(json.loads(l).get("timestamp") or 0)
         except Exception:
             return 0.0
-    merged = [l for l in dict.fromkeys(lines(local) + extra) if sid(l) not in gone]
+    merged = [l for l in dict.fromkeys(read() + extra) if sid(l) not in gone]
     if extra:
         merged.sort(key=ts)
     tmp = local + ".sessync.tmp"
@@ -532,7 +566,7 @@ forget_local() {
   local out log=${2:-$logf}
   out=$(engine forget-local "$1" --config "$cfg" --history-dir "$st/history" --own "$(host_id).jsonl" \
     --cache "${XDG_CACHE_HOME:-$HOME/.cache}/sessync/find" --tmp "$CLAUDE_TMP" \
-    ${3:+--keep "$3" --home "$HOME" --canon "$(canon_home)"} --log "$log" 2>>"$log") || return 1
+    ${3:+--keep "$3" --home "$HOME" --canon "$(canon_home)" --names "$st/map.json"} --log "$log" 2>>"$log") || return 1
   rm -f "$st/open/$1"
   printf '%s\n' "$out"
 }
@@ -670,6 +704,13 @@ sync_locked() {
   [ -n "$APPLY_DELETES" ] && mode=apply
   # Another user name here: project folders are renamed between the storage's home and this one
   [ "$(enc "$HOME_CANON")" != "$(enc "$HOME")" ] && map=("--map=$(enc "$HOME_CANON"):$(enc "$HOME")")
+  # Storage format 5: some folders have names in it — every Mac follows them, with pairs of its own or not
+  if [ "${STORE_FORMAT:-0}" -ge "$FORMAT_MAP" ]; then
+    rclone mkdir ss:folders 2>/dev/null
+    map=(--folders ss:folders --config "$conf" --canon "$HOME_CANON" --map-out "$st/map.json")
+  else
+    rm -f "$st/map.json"
+  fi
 
   mkdir -p "$cfg/projects"
   : > "$st/run.log"
@@ -765,7 +806,7 @@ resume_check() {
     key=${tp#"$cfg/projects/"} rh=$(enc "$(canon_home)") lh=$(enc "$HOME")
     [ "$rh" != "$lh" ] && map=("--map=$rh:$lh")
     ahead=$(engine ahead ss:projects ss:seg/projects ss:history "$tp" "$st/engine/projects.json" \
-      "--key=$key" --host "$(host_id)" ${map[@]+"${map[@]}"} 2>/dev/null)
+      "--key=$key" --host "$(host_id)" --names "$st/map.json" ${map[@]+"${map[@]}"} 2>/dev/null)
   fi
   SESSYNC_OPEN_SID=$sid nohup "$self" _run >/dev/null 2>&1 &
   case $ahead in ahead*) ;; *) return 0 ;; esac
@@ -1192,7 +1233,7 @@ case "${1:-now}" in
     done
     rm -f "$st/loop.pid" ;;
 
-  find) shift; SESSYNC_HOME_CANON=$(canon_home) exec "$PY" -I "$LIB/find.py" "$@" ;;
+  find) shift; SESSYNC_HOME_CANON=$(canon_home) SESSYNC_MAP="$st/map.json" exec "$PY" -I "$LIB/find.py" "$@" ;;
 
   status)
     if [ -n "$BUCKET$REMOTE" ]; then say "Storage: $(storage_desc), encrypted on this Mac" "Хранилище: $(storage_desc), данные зашифрованы на Mac"
@@ -1222,6 +1263,11 @@ case "${1:-now}" in
       "Срок хранения сессий (cleanupPeriodDays) меньше 10 лет — исправит ближайшая синхронизация (sessync)"
     if [ "$(enc "$(canon_home)")" != "$(enc "$HOME")" ]; then
       say "Project folders: $(canon_home) in the storage = $HOME here" "Папки проектов: $(canon_home) в хранилище = $HOME здесь"
+    fi
+    if [ -f "$st/map.json" ]; then
+      "$PY" -I "$LIB/maps.py" show "$st/map.json" 2>/dev/null | while IFS=$'\t' read -r n path; do
+        say "Folder name: $path = $n" "Имя папки: $path = $n"
+      done
     fi
     sessions=$(find "$cfg/projects" -name '*.jsonl' -not -path '*/subagents/*' -not -path '*/memory/*' 2>/dev/null | wc -l | tr -d ' ')
     say "Here: $sessions sessions, $(du -sh "$cfg/projects" 2>/dev/null | cut -f1)" "Локально: сессий $sessions, $(du -sh "$cfg/projects" 2>/dev/null | cut -f1)"
@@ -1344,7 +1390,9 @@ print(("  из них дописанные части сессий (хвосты
     done
     n=0
     while IFS= read -r m; do
-      day=${m%%/*}; rel=${m#*/projects/}; loc=$(local_key "$rel")
+      day=${m%%/*}; rel=${m#*/projects/}
+      loc=$(local_key "$rel") || {
+        say "Skipped — its folder has no place on this Mac: $rel" "Пропущено — у её папки нет места на этом Mac: $rel"; continue; }
       if ! inside_projects "$cfg/projects/${loc%.rclonelink}"; then
         say "Skipped — leads out of the projects folder: $loc" "Пропущено — ведёт за пределы папки проектов: $loc"; continue
       fi
@@ -1377,7 +1425,7 @@ print(("  из них дописанные части сессий (хвосты
         i=$((i + 1)); rclone copyto "ss:trash/$m" "$d/$i.jsonl" 2>>"$logf"
       done
       if ls "$d"/*.jsonl >/dev/null 2>&1; then
-        k=$(engine put-prompts "$d"/*.jsonl --config "$cfg" --home "$HOME" --canon "$(canon_home)" --log "$logf" 2>>"$logf")
+        k=$(engine put-prompts "$d"/*.jsonl --config "$cfg" --home "$HOME" --canon "$(canon_home)" --names "$st/map.json" --log "$logf" 2>>"$logf")
         [ "${k:-0}" -gt 0 ] && say "Its prompts are back in the history: $k" "Её промпты вернулись в историю: $k"
       fi
       rm -rf "$d"
@@ -1583,7 +1631,7 @@ EOF
         say "Downloading the originals of slimmed sessions that have no text copy here…" \
           "Скачиваю оригиналы облегчённых сессий, у которых здесь нет копии текста…"
         w="$st/engine/work-index"; mkdir -p "$w"
-        engine original --text "$FULL" --local "$cfg/projects" --marks ss:slim --originals ss:originals \
+        engine original --text "$FULL" --local "$cfg/projects" --names "$st/map.json" --marks ss:slim --originals ss:originals \
           --out "$w" > "$w.list"; rc=$?
         n=$(wc -l < "$w.list" | tr -d ' '); cat "$w.list"
         rm -r "$w" "$w.list" 2>/dev/null
