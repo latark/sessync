@@ -72,7 +72,9 @@ project folders under ~/work @WORK… in the storage, so another Mac can have th
 was synced before moves once: here with a rename, in the storage with copies made there (originals and
 marks of slimmed files, tails, bases last) and only then deletions, like any others saved in the state
 first. If the same file is already under the new name, the copy that goes on from the other stays, a
-session that went two ways becomes a branch, and the storage's old object goes to the trash.
+session that went two ways becomes a branch, and the storage's old object goes to the trash. The same
+file means the same content, not the same size. The old name's mark and original never stay behind: they
+follow the file, or the original goes to the trash if the new name has a mark of its own.
 
 --map=REMOTE:LOCAL: on a Mac with another user name, project folders (the first path component,
 named after the absolute path by Claude Code) under the storage's home prefix REMOTE are LOCAL here.
