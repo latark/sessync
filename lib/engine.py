@@ -807,12 +807,20 @@ class Engine:
             if c == have:
                 self.files.pop(key, None)
                 self.copy_over(src, path)
-            elif c < n:
+            elif c < n and not (gone and self.stored(key, src, n)):
                 self.files.pop(key, None)
                 self.keep_both(key, path, src, c, n)
         if gone:
             os.unlink(src)
         return True
+
+    def stored(self, key, src, n):
+        """src is what the storage has under key: it comes from there, the file here becomes the branch."""
+        rf = self.rem.get(key)
+        if rf is None or rf.base is None or kind_of(key) != "log" or rf.L != n:
+            return False
+        with open(src, "rb") as f:
+            return f.read() == self.read_range(key, rf, 0, n)
 
     @staticmethod
     def copy_over(src, path):
@@ -2540,14 +2548,11 @@ def cmd_original(a):
         m = MARK_RE.match(name)
         if not key or not m or unsafe(key):
             continue
+        here = key
+        if names:
+            top, sep, rest = key.partition("/")
+            here = (names.to_local(top if top[:1] == "@" else names.to_key(names.to_local(top))) or top) + sep + rest
         if a.text:
-            here = key
-            if names:
-                top, sep, rest = key.partition("/")
-                top = names.to_local(names.to_key(names.to_local(top)) if top[:1] != "@" else top)
-                if top is None:
-                    continue
-                here = top + sep + rest
             txt = os.path.join(a.text, here + ".zst")
             if os.path.exists(txt) or not os.path.exists(os.path.join(a.local, here)):
                 continue
@@ -2564,7 +2569,7 @@ def cmd_original(a):
             continue
         if sid_of(key) != a.sid:
             continue
-        dst = os.path.join(a.out, key)
+        dst = os.path.join(a.out, here)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         got = fetch_original(a, key, m[5], dst + ".sessync.tmp")
         if not got:

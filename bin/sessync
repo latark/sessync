@@ -1685,7 +1685,7 @@ TXT
     [[ ${2:-} =~ $UUID_RE ]] || { say "Which session: sessync original <session id>" "Какую сессию: sessync original <id сессии>"; exit 1; }
     load_env || { say "Storage is not set up: sessync setup" "Хранилище не настроено: sessync setup"; exit 1; }
     out="${3:-$PWD/sessync-original-$2}"
-    engine original "$2" --marks ss:slim --originals ss:originals --out "$out"; rc=$?
+    engine original "$2" --names "$st/map.json" --marks ss:slim --originals ss:originals --out "$out"; rc=$?
     if [ $rc -eq 2 ]; then say "This session was not slimmed, or its original is gone (kept $ORIGINALS_DAYS days)" \
       "Эта сессия не облегчалась, или её оригинала уже нет (хранится $ORIGINALS_DAYS дн.)"; fi
     exit $rc ;;

@@ -872,6 +872,76 @@ for step in $(seq 1 ${STEPS:-40}); do
 done
 check "обрывы проверены до самого конца переезда" test -n "$left"
 
+echo "== Имена папок: Mac без пары, ошибка в config, обе стороны с одной сессией, корзина, длинные пути"
+mkdir -p "$T/s3/bucket10"; PB=bucket10
+oa() { HOME=/Users/alice ss OA "$@"; }
+ob() { HOME=/home/bob ss OB "$@"; }
+oc() { HOME=/Users/carl ss OC "$@"; }
+for m in OA OB OC; do mac $m; setconf $m bucket10; done
+F1=61111111-1111-4111-8111-111111111111 F2=62222222-2222-4222-8222-222222222222 F3=63333333-3333-4333-8333-333333333333
+files() { find "$T/s3/bucket10" -type f | wc -l | tr -d ' '; }
+for bad in '~/work = МОЁ' '~/work =' '~/work'; do
+  pairs OA "$bad"
+  check "config «${bad}»: отказ" sh -c "$(declare -f ss oa); T='$T' here='$here'; ! oa now"
+  check "config «${bad}»: причина и строка названы" contains "$(stf OA error)" "$bad"
+done
+pairs OA '~/work = WORK' '~/code = WORK'
+check "две папки с одним именем: отказ" sh -c "$(declare -f ss oa); T='$T' here='$here'; ! oa now"
+check "две папки с одним именем: причина" contains "$(stf OA error)" "две папки с именем WORK"
+check "с ошибкой в config ничего не отправлено" test "$(files)" = 0
+# обе машины уже знают одну сессию: F1 одинаковая, F2 продолжена на обеих по-разному
+setconf OA bucket10
+tell OA $F1 /Users/alice/work/app "общая"; tell OA $F2 /Users/alice/work/app "начало"; tell OA $F3 /Users/alice/work/app "забыть"
+oa now >/dev/null
+mkdir -p "$T/OB/projects/-home-bob-Projects-app"; cp -p "$T/OA/projects/-Users-alice-work-app/"*.jsonl "$T/OB/projects/-home-bob-Projects-app/"
+ob now >/dev/null
+tell OA $F2 /Users/alice/work/app "по пути A"; tell OB $F2 /home/bob/Projects/app "по пути B"
+oa now >/dev/null; ob now >/dev/null
+echo '{"display":"промпт забыть","timestamp":5,"project":"/Users/alice/work/app","sessionId":"'$F3'"}' >> "$T/OA/history.jsonl"
+pairs OA '~/work = WORK'; pairs OB '~/Projects = WORK'
+oa now >/dev/null; ob now >/dev/null; oa now >/dev/null; ob now >/dev/null; oa now >/dev/null
+for m in OA OB; do
+  check "$m: общая сессия одна" test "$(find "$T/$m/projects" -name "$F1.jsonl" | wc -l | tr -d ' ')" = 1
+  check "$m: оба продолжения целы" sh -c "grep -rqF 'по пути A' '$T/$m/projects' && grep -rqF 'по пути B' '$T/$m/projects'"
+  check "$m: разошедшаяся — одной веткой" test "$(grep -rlF начало "$T/$m/projects" --include='*.jsonl' | wc -l | tr -d ' ')" = 2
+done
+check "OC без пары: синхронизация" oc now
+check "OC без пары: папка первого Mac" test -f "$T/OC/projects/-Users-carl-work-app/$F1.jsonl"
+tell OC c1 /Users/carl/work/new "с третьего Mac"; oc now >/dev/null; ob now >/dev/null
+check "OB: сессия Mac без пары — в ~/Projects" test -f "$T/OB/projects/-home-bob-Projects-new/c1.jsonl"
+echo "-- корзина"
+check "OB: forget" ob forget $F3 -y
+oa now >/dev/null; oc now >/dev/null
+check "OA: забытая удалена" test ! -e "$T/OA/projects/-Users-alice-work-app/$F3.jsonl"
+check "OA: промпт забытой удалён" absent "$T/OA/history.jsonl" "промпт забыть"
+check "OA: в корзине видна" has OA "$F3" trash
+check "OA: restore" oa restore $F3
+oa now >/dev/null; ob now >/dev/null
+check "OA: вернулась в ~/work" test -f "$T/OA/projects/-Users-alice-work-app/$F3.jsonl"
+check "OB: вернулась в ~/Projects" test -f "$T/OB/projects/-home-bob-Projects-app/$F3.jsonl"
+check "OB: промпт вернулся со своим путём" sh -c "grep 'промпт забыть' '$T/OB/history.jsonl' | grep -q /home/bob/Projects/app"
+echo "-- длинные пути"
+long=$(printf 'очень-длинная-папка/%.0s' 1 2 3 4 5 6 7 8 9 10 11 12)end
+cut200() { printf '%s' "$1" | "$PY3" -I -c 'import re,sys; print(re.sub(r"[^A-Za-z0-9]", "-", sys.stdin.buffer.read().decode())[:200])'; }
+PY3=${SESSYNC_PYTHON:-python3}
+longs() {  # longs Mac путь хеш id текст — сессия в папке, имя которой Claude Code сократил
+  local d; d="$T/$1/projects/$(cut200 "$2")-$3"; mkdir -p "$d"
+  printf '{"type":"user","message":{"role":"user","content":"%s"},"cwd":"%s","sessionId":"%s","timestamp":"2026-10-10T10:00:00Z"}\n' "$5" "$2" "$4" >> "$d/$4.jsonl"
+}
+longs OA "/Users/alice/work/$long" abc123 g1 "длинная A"
+longs OB "/home/bob/Projects/$long" zzz999 g2 "длинная B"   # хеш на другом Mac другой
+oa now >/dev/null; ob now >/dev/null; oa now >/dev/null; ob now >/dev/null
+check "длинный путь: OB берёт сессию в папку, которую сделал Claude Code" test -f "$T/OB/projects/$(cut200 "/home/bob/Projects/$long")-zzz999/g1.jsonl"
+check "длинный путь: OA — тоже" test -f "$T/OA/projects/$(cut200 "/Users/alice/work/$long")-abc123/g2.jsonl"
+check "длинный путь: папка в каждом Mac одна" sh -c "[ \$(ls '$T/OA/projects' | awk 'length > 200' | wc -l) = 1 ] && [ \$(ls '$T/OB/projects' | awk 'length > 200' | wc -l) = 1 ]"
+rm -f "$T/OC/config/sessync/config"; pairs OC '~/code = WORK'
+oc now >/dev/null
+check "OC: пара добавлена позже — папки переехали" test -f "$T/OC/projects/-Users-carl-code-app/$F1.jsonl" -a ! -e "$T/OC/projects/-Users-carl-work-app"
+check "OC: длинная — в ~/code" sh -c "ls '$T/OC/projects' | grep -q '^-Users-carl-code-.*-[a-z0-9]*\$' && find '$T/OC/projects' -name g1.jsonl | grep -q carl-code"
+a1=$(tree OA) b1=$(tree OB) c1=$(tree OC)
+oa now >/dev/null; ob now >/dev/null; oc now >/dev/null
+check "повторный запуск ничего не меняет" test "$a1$b1$c1" = "$(tree OA)$(tree OB)$(tree OC)"
+
 echo "== Хранилище rclone: любое, что понимает rclone"
 for m in W X; do mac $m; printf 'STORAGE=rclone\nREMOTE=%s\n' "$T/rclone-remote/sessync" > "$T/$m/config/sessync/config"; done
 mkdir -p "$T/rclone-remote"
@@ -1038,6 +1108,22 @@ check "ждёт другая синхронизация: облегчённых 
 check "следующая фоновая — остальные" run SA now
 check "фоновая: облегчены все" test "$(slimmed)" = 3
 ss SA slim off >/dev/null
+
+echo "== sessync slim и имена папок: облегчённое переезжает вместе с меткой и оригиналом"
+printf '/tmp/sl = SL\n' >> "$T/SA/config/sessync/config"; printf '/tmp/moved = SL\n' >> "$T/SB/config/sessync/config"
+before=$(cat "$T/SA/projects/-tmp-sl/$S1.jsonl" | cksum)
+run SA now >/dev/null; run SB now >/dev/null; run SA now >/dev/null; run SB now >/dev/null
+check "B: облегчённая сессия — в папке этого Mac" cmp "$T/SA/projects/-tmp-sl/$S1.jsonl" "$T/SB/projects/-tmp-moved/$S1.jsonl"
+check "B: прежней папки нет" sh -c "! ls '$T/SB/projects/-tmp-sl' 2>/dev/null | grep -q ."
+check "A: сессия осталась облегчённой" test "$(cat "$T/SA/projects/-tmp-sl/$S1.jsonl" | cksum)" = "$before"
+check "метки и оригиналы — под именем, прежних нет" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R --files-only ss:originals; echo; rclone lsf -R --files-only ss:slim' > '$T/so.txt'; [ \$(grep -c '@SL/5' '$T/so.txt') = 6 ] && ! grep -q -- '-tmp-sl/' '$T/so.txt'"
+check "original после переезда — байт в байт" sh -c "$(declare -f ss); T='$T' here='$here'; ss SB original $S1 '$T/orig-moved' >/dev/null && cmp '$T/orig-moved/-tmp-moved/$S1.jsonl' '$T/orig1.jsonl'"
+check "B: find --raw находит вырезанное" has SB "$S1" find --raw спрятано-51111111
+check "после переезда ничего не передаётся" has SA 'отправлено файлов 0, получено 0' now
+big SA -tmp-sl "${S1%1}a"; run SA now >/dev/null
+check "slim run с именами папок" has SA 'облегчено: 1' slim run 5
+run SB now >/dev/null
+check "B берёт облегчённую в свою папку" cmp "$T/SA/projects/-tmp-sl/${S1%1}a.jsonl" "$T/SB/projects/-tmp-moved/${S1%1}a.jsonl"
 
 echo "== English"
 en() { SESSYNC_LANG=en ss "$@"; }
