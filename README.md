@@ -217,7 +217,7 @@ prompt history follows it. Projects outside the home folder work the same way (`
 - Sessions already in the storage move to the name by themselves, without loss or duplicates; an
   interrupted move is finished by the next sync. A session open in Claude Code moves after it closes.
 - **Update sessync on all Macs before you write the first pair.** It raises the storage format, for
-  good: versions 3.2.2 and older then stop with "the storage format is newer than this version" and
+  good: versions 3.2.2 and older then stop with "the storage is in a newer format than this version" and
   change nothing.
 - A Mac without a pair for a name keeps those projects where the Mac that named the folder first has
   them. On a Mac with a pair, sessions from the other Macs' folders of that name move too: if this
