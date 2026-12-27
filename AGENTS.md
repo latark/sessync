@@ -10,6 +10,8 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
 - `lib/engine.py` — python3 with no dependencies on top of rclone: transcripts are a base plus
   tails (only appended bytes travel), attachments go whole, links as `.rclonelink`; conflicts,
   trash, mass-deletion guard, tail compaction, home-folder mapping. Details — its docstring.
+- `lib/maps.py` — folder names shared by all Macs (`~/work = WORK` in the config): a project folder or
+  a history path here ↔ in the storage; the engine, `find` and `bin/sessync` all go through its `Map`.
 - `lib/find.py` — `sessync find`: an index of the conversations in `~/.cache/sessync/find`, reads
   only what was appended (by offset and inode); `--raw` also searches `~/.cache/sessync/full/`.
 - `lib/slim.py` — slimming a transcript and checking it against the original (pure functions);
@@ -61,14 +63,18 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    forgotten session), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
    <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.zst` or `.xz`), `v1-check/keycheck`. The
    check file's first line (`cc-sync key check v1`, from the tool's old name) never changes; the
-   second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 3 stays otherwise),
+   second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 5 — `FORMAT_MAP` —
+   only once a config has a folder name, 3 stays otherwise; it never goes down),
    the third — the storage's home folder (`home /Users/…`). A tail is named
-   `<start:016d>-<end:016d>-<level>-<signature:12>-<Mac>`. Changing the layout or names means
+   `<start:016d>-<end:016d>-<level>-<signature:12>-<Mac>`. In format 5 a project folder under a named
+   one is `@NAME<rest>` in every tree, and `folders/<NAME>/<quoted path>` are empty marks of the
+   folders a name stands for. A move to the name (`move_there`) writes the new place in full before
+   the old one is deleted, so it can stop anywhere and be run again. Changing the layout or names means
    raising `FORMAT` and a migration: old data must stay readable, old versions must stop.
 4. **Transcripts are only appended to** — tails, signatures of the last 4 KB and the search index
    by offset all depend on it. The engine sends a rewritten file whole only if it got longer and the
    storage didn't change; otherwise it's a conflict. Only whole lines are sent. The home-folder
-   mapping renames the first path component only and never touches file contents (prompt history is
+   mapping and the folder names (`lib/maps.py`) rename the first path component only and never touches file contents (prompt history is
    merged line by line and may be rewritten). If Claude Code starts rewriting transcripts, revisit
    all of this. **The one exception is `sessync slim`** (`lib/slim.py`, off unless turned on), in
    this order and never otherwise: the original goes to `originals/`, unpacks here to the same
