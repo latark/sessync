@@ -24,7 +24,12 @@ sometimes API keys from a `.env`. sessync is built so that the storage never see
 - **Nothing is written outside the projects folder.** Even a Mac that has the password (and so can
   write anything into the storage) can't make sessync write elsewhere on your other Macs: paths
   with `..` are skipped, and nothing is written through a link to a folder outside
-  `~/.claude/projects` (subagent links come from the storage as they are).
+  `~/.claude/projects` (subagent links come from the storage as they are). The prompt history has its
+  own file, and settings are the exception you turn on yourself (below).
+- **Settings travel only if you choose so** (`sessync settings`, off by default), and then only the
+  chosen parts of `~/.claude`: anything else in the storage's settings tree is ignored, links inside
+  the parts are neither sent nor written through. `settings.local.json`, `plugins` and files that look
+  like secrets (`.env`, `*.pem`…) need to be named. Keys inside other files are not looked for.
 - **Your terminal is safe from transcript text.** `sessync find` strips control characters (ESC/OSC
   sequences, BEL, bidi) before printing, so command output or page text stored in a transcript can't
   run in your terminal. Session titles shown by `sessync conflicts` are cleaned the same way, and
@@ -46,6 +51,9 @@ sometimes API keys from a `.env`. sessync is built so that the storage never see
 
 - Someone with access to your unlocked Mac, or software running as your user: sessions lie there in
   the clear, as they do without sessync, and the Keychain hands secrets to your own processes.
+- One of your own Macs, once you sync settings. Hooks, skills and scripts from it run on the others, so
+  whoever controls one Mac (or has both the storage keys and the encryption password) can run code on
+  all that sync them. With settings off, sessync carries nothing that runs.
 - A weak encryption password. On the first Mac sessync creates a random 32-character one; if you
   choose your own, make it long. rclone crypt uses its built-in salt (sessync doesn't set
   `password2`), so the password is the only secret.
