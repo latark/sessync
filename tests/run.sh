@@ -1216,6 +1216,17 @@ printf 'копия\n' > "$T/D/projects/-tmp-p5/s9.jsonl.conflict2"
 chmod a-w "$ro"
 check "временный файл не создать — код 0" notmp
 check "временный файл не создать — копия всё равно удалена" test ! -e "$T/D/projects/-tmp-p5/s9.jsonl.conflict2"
+# То же со счётчиками синхронизации: движок отдал «3 4 5 6», а в журнал и last шло «отправлено 0».
+# Движок и всё, что пишет файлы, подменены: при ulimit -f 0 настоящая синхронизация не пройдёт
+counts() {
+  local out
+  out=$(cd "$ro" && trap '' XFSZ && ulimit -f 0 && TMPDIR="$ro" at D "
+    take_lock() { :; }; release_lock() { :; }; check_key() { HOME_CANON=\$HOME; }; engine() { echo '3 4 5 6'; }
+    forget_settle() { :; }; merge_history() { :; }; clean_trash() { :; }; clean_originals() { :; }
+    log() { echo \"\$*\"; }; sync_all" 2>&1)
+  grep -q 'отправлено 3 (' <<<"$out" && grep -q 'получено 4 (' <<<"$out"
+}
+check "временный файл не создать — счётчики синхронизации не нули" counts
 chmod u+w "$ro"
 
 echo

@@ -704,7 +704,7 @@ sync_locked() {
     --forget "$st/forget" --tombs ss:forgotten --forgot-out "$st/forgot-run" --forgotten-out "$st/forgotten-all" \
     ${map[@]+"${map[@]}"} ${slim[@]+"${slim[@]}"} --log "$st/run.log" 2>>"$st/run.log"); rc=$?
   local up=0 down=0 bup=0 bdown=0 hist_ok=1
-  [ $rc -eq 0 ] && read -r up down bup bdown <<<"$res"
+  [ $rc -eq 0 ] && read -r up down bup bdown < <(printf '%s\n' "$res")   # not <<<, as in conflicts --delete
   [ $rc -eq 0 ] && forget_settle
   merge_history || hist_ok=""
   cat "$st/run.log" >> "$logf"

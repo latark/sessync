@@ -4,6 +4,8 @@
 
 - `sessync conflicts --delete` no longer says «Копии удалены» when a copy could not be removed. It names each file
   it failed on with the reason, keeps the conflict mark, and exits with code 1; copies that were removed stay removed.
+- A sync no longer reports «sent 0, received 0» (in its summary, the log and `last`) when bash cannot create a
+  temporary file (a full disk) although files did travel.
 
 ## 3.2.2 — 2026-12-20
 
