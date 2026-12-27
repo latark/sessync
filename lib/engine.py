@@ -712,7 +712,7 @@ class Engine:
         """Folders synced before they got a name (or a longer one) move to it: here, in this Mac's
         state and in the storage. Every step can be repeated: an interrupted run is finished by the
         next one, on any Mac. → the lists as they are now."""
-        renamed = {}
+        renamed, elsewhere = {}, []
         for key in list(self.files):
             new = self.proper(key)
             if new != key:
@@ -725,6 +725,18 @@ class Engine:
                     else:
                         st["rmtime"] = None
                     self.files[new] = renamed[new] = st
+                    if key not in rem:
+                        elsewhere.append((key, new))
+                elif kind_of(key) == "log" and (st["s"], st["sig"]) != (self.files[new].get("s"), self.files[new].get("sig")):
+                    # two versions came under one name: which of them is here and which there — by content
+                    self.files[new] = self.logstate(0, sha(b""), -1, -1, None)
+        if elsewhere and self.a.trash:
+            # moved by another Mac. An object of ours it had to merge went to the trash: what is under
+            # the name now may be the other version, of the same size too
+            put_away = {it["Path"].partition("/")[2] for it in listing(self.a.trash.rpartition("/")[0])}
+            for key, new in elsewhere:
+                if f"{self.a.tree}/{key}" in put_away:
+                    self.doubt(new)
         moved = self.move_here(opened)
         there = self.move_there(rem, opened)
         if moved or there:
@@ -742,6 +754,14 @@ class Engine:
                 self.files.pop(key, None)
         self.map.save(self.a.map_out)
         return loc, rem
+
+    def doubt(self, key):
+        """The version here and the one in the storage may differ, whatever their sizes say: they are
+        compared by content in this run."""
+        if kind_of(key) == "log":
+            self.files.pop(key, None)
+        elif kind_of(key) == "whole":
+            self.files[key] = {"k": "w", "size": -1, "mtime": -1, "rsize": -1, "rmtime": None}
 
     def move_here(self, opened):
         """Project folders here that belong elsewhere on this Mac: ~/work of another Mac is ~/Projects."""
@@ -807,9 +827,11 @@ class Engine:
             if c == have:
                 self.files.pop(key, None)
                 self.copy_over(src, path)
-            elif c < n and not (gone and self.stored(key, src, n)):
+            elif c < n:
+                # the state may be src's: with it the version here would go over src's in the storage
                 self.files.pop(key, None)
-                self.keep_both(key, path, src, c, n)
+                if not (gone and self.stored(key, src, n)):
+                    self.keep_both(key, path, src, c, n)
         if gone:
             os.unlink(src)
         return True
@@ -840,12 +862,60 @@ class Engine:
         """The new name already holds this very file: a move that broke off, or another Mac's."""
         a, b = self.rem[old], self.rem[new]
         if kind_of(old) != "log":
-            return a.base[0] == b.base[0]
+            return a.base[0] == b.base[0] and self.same_object(f"{self.rbase}/{old}", f"{self.rbase}/{new}", a.base[0])
         if b.L < a.L or a.base[0] != b.base[0]:
             return False
         if {s.name for s in a.chain} <= {s.name for s in b.chain} and old in started:
             return True
         return sha(self.read_range(old, a, max(0, a.L - W), a.L)) == sha(self.read_range(new, b, max(0, a.L - W), a.L))
+
+    def same_object(self, a, b, size):
+        names = []
+        for path in (a, b):
+            self.nparts += 1
+            names.append(os.path.join(self.work, "verify", str(self.nparts)))
+            os.makedirs(os.path.dirname(names[-1]), exist_ok=True)
+            cat(path, 0, size, names[-1])
+        same = filecmp.cmp(*names, shallow=False)
+        for name in names:
+            os.unlink(name)
+        return same
+
+    def move_slim(self, olds, todo, marks):
+        """The marks and originals of slimmed files go where their files go: to the new name, or, if the
+        file there has a mark of its own, the original goes to the trash. → what to delete under the old names."""
+        jobs, drop = {}, []
+        for old in olds:
+            if old not in marks:
+                continue
+            (a, _, rest), b = old.partition("/"), todo[old].partition("/")[0]
+            date, name = marks[old][4:]
+            keep = marks.setdefault(todo[old], marks[old])[5] == name
+            to = f"{self.a.originals}/{date}/{b}" if keep else f"{self.a.trash}/originals/{date}/{a}" if self.a.trash else ""
+            jobs.setdefault((0, "o", self.a.originals, f"{date}/{a}", to), []).extend(rest + x for x in archive.EXTS)
+            if keep:
+                jobs.setdefault((1, "m", self.a.slim_marks, a, f"{self.a.slim_marks}/{b}"), []).append(f"{rest}/{name}")
+            else:
+                drop.append(["m", f"{old}/{name}"])
+        return self.copy_there(jobs) + drop
+
+    def copy_there(self, jobs):
+        """Copies inside the storage, step by step: {(step, kind, root, folder, where to): [names]}.
+        Nowhere to (the trash is off) — only deleted. → what to delete at the old place."""
+        drop = []
+        for (_, kind, root, a, dst), names in sorted(jobs.items()):
+            if kind == "o":
+                have = {it["Path"] for it in listing(f"{root}/{a}")}
+                names = [x for x in names if x in have]
+                if not names:
+                    continue
+            lst = os.path.join(self.work, "move.txt")
+            with open(lst, "w", encoding="utf-8") as f:
+                f.write("\n".join(names) + "\n")
+            if dst:
+                rclone("copy", f"{root}/{a}", dst, "--files-from-raw", lst, "--no-traverse")
+            drop += [[kind, f"{a}/{x}"] for x in names]
+        return drop
 
     def move_there(self, rem, opened):
         """Objects of the storage under a folder's old name go to the new one: copied inside the
@@ -871,26 +941,11 @@ class Engine:
             a, b = old.partition("/"), new.partition("/")
             if a[2] != b[2]:
                 raise Fail(tx("can't rename ", "не переименовать ") + old)
-            if old in marks:
-                date = marks[old][4]
-                jobs.setdefault((0, "o", self.a.originals, f"{date}/{a[0]}", f"{date}/{b[0]}"), []).extend(
-                    a[2] + x for x in archive.EXTS)
-                jobs.setdefault((1, "m", self.a.slim_marks, a[0], b[0]), []).append(f"{a[2]}/{marks[old][5]}")
             for s in rem[old].segs:
-                jobs.setdefault((2, "s", self.rseg, a[0], b[0]), []).append(f"{a[2]}/{s.name}")
-            jobs.setdefault((3, "b", self.rbase, a[0], b[0]), []).append(a[2])
-        drop = []
-        for (step, kind, root, a, b), names in sorted(jobs.items()):
-            if kind == "o":
-                have = {it["Path"] for it in listing(f"{root}/{a}")}
-                names = [x for x in names if x in have]
-                if not names:
-                    continue
-            lst = os.path.join(self.work, "move.txt")
-            with open(lst, "w", encoding="utf-8") as f:
-                f.write("\n".join(names) + "\n")
-            rclone("copy", f"{root}/{a}", f"{root}/{b}", "--files-from-raw", lst, "--no-traverse")
-            drop += [[kind, f"{a}/{x}"] for x in names]
+                jobs.setdefault((2, "s", self.rseg, a[0], f"{self.rseg}/{b[0]}"), []).append(f"{a[2]}/{s.name}")
+            jobs.setdefault((3, "b", self.rbase, a[0], f"{self.rbase}/{b[0]}"), []).append(a[2])
+        # an interrupted move has copied them already, but deleted nothing yet: those of "gone" go too
+        drop = self.move_slim([*copy, *gone], todo, marks) + self.copy_there(jobs)
         for old in gone:
             drop += [["b", old]] + [["s", f"{old}/{s.name}"] for s in rem[old].segs]
         self.pending += [x for x in drop if x not in self.pending]
@@ -909,8 +964,10 @@ class Engine:
                             shutil.copyfileobj(x, f)
                 if not self.absorb(new, tmp, opened, False):
                     continue
+                self.doubt(new)   # the version here may be the old name's, not the new one's
             done.append(old)
         if done:
+            self.pending += [x for x in self.move_slim(done, todo, marks) if x not in self.pending]
             self.to_trash(done, rem)
         n = len(copy) + len(gone) + len(done)
         if n:
@@ -1341,15 +1398,17 @@ class Engine:
         known = len(self.files)
         forget = self.forget_marks(opened)
         self.marks = self.slim_marks()
+        # by the marks, not by the files: an interrupted run may have left a mark without its file
+        self.forget_slim = sorted(k for k in self.marks if sid_of(k) in forget and sid_of(k) not in opened)
 
         for key in sorted(set(loc) | set(rem) | set(self.files)):
             st, l, rf = self.files.get(key), loc.get(key), rem.get(key)
-            if key in self.skip:
-                continue
             sid = sid_of(key)
             if sid in forget:
                 if sid not in opened:  # while it is open, nothing of it changes, nothing is sent
                     self.forget_key(key, sid, l, rf)
+                continue
+            if key in self.skip:
                 continue
             if l is None and (rf is None or rf.base is None):
                 self.files.pop(key, None)
@@ -1450,8 +1509,6 @@ class Engine:
         or at once, asked for "now" here. Never sent, never received."""
         if l is not None:
             self.forget_here.append(key)
-        if key in self.marks:
-            self.forget_slim.append(key)
         if rf is not None and sid in self.now:
             if rf.base is not None:
                 self.pending.append(["b", key])
@@ -1482,19 +1539,11 @@ class Engine:
                 except OSError:
                     break
                 d = os.path.dirname(d)
-        for key in self.forget_slim:
-            # its original: to the trash (not "now"), then out of the storage; then the mark
-            L0, _, _, _, date, name = self.marks[key]
-            for ext in archive.EXTS:
-                orig = f"{self.a.originals}/{date}/{key}{ext}"
-                if sid_of(key) not in self.now and self.a.trash:
-                    subprocess.run(["rclone", "copyto", orig, f"{self.a.trash}/originals/{date}/{key}{ext}"],
-                                   capture_output=True)  # an original older than a year is gone already
-                subprocess.run(["rclone", "deletefile", orig], capture_output=True)
-            rclone("deletefile", f"{self.a.slim_marks}/{key}/{name}")
+        self.forget_originals()
         for key in set(self.forget_slim) | set(self.forget_here):
-            full = (self.here(key) if self.map else key) + ".zst"
-            if self.a.full and os.path.exists(os.path.join(self.a.full, full)):
+            full = (self.here(key) if self.map else key)
+            full = full and full + ".zst"
+            if self.a.full and full and os.path.exists(os.path.join(self.a.full, full)):
                 os.remove(os.path.join(self.a.full, full))
         now = [sid for sid, kind in self.forgot if kind == "now"]
         if now and self.a.trash:
@@ -1512,6 +1561,25 @@ class Engine:
         if n:
             log(tx("forgotten sessions (sessync forget), deleted here: ",
                    "забытые сессии (sessync forget), удалено здесь: ") + str(n) + tx(" files", " файлов"))
+
+    def forget_originals(self):
+        """The originals of forgotten sessions: to the trash (not "now"), then out of the storage, and
+        only then the marks. "now" goes by a list of all originals: nothing of it may stay, a leftover
+        without a mark either."""
+        sids = {sid_of(key) for key in self.forget_slim} | {sid for sid, kind in self.forgot if kind == "now"}
+        if not sids or not self.a.originals:
+            return
+        names = [it["Path"] for it in listing(self.a.originals)]
+        names = [x for x in names if sid_of(x.partition("/")[2]) in sids]
+        marks = [f"{key}/{self.marks[key][5]}" for key in self.forget_slim]
+        kept = [x for x in names if sid_of(x.partition("/")[2]) not in self.now]
+        lst = os.path.join(self.work, "forget-originals.txt")
+        for args, x in ((("copy", self.a.originals, f"{self.a.trash}/originals"), kept if self.a.trash else []),
+                        (("delete", self.a.originals), names), (("delete", self.a.slim_marks), marks)):
+            if x:
+                with open(lst, "w", encoding="utf-8") as f:
+                    f.write("\n".join(x) + "\n")
+                rclone(*args, "--files-from-raw", lst)
 
     # ---- slimming (sessync slim) ---------------------------------------------------------------
     def slim_marks(self):
