@@ -1345,10 +1345,13 @@ check "части: status их называет" has SNC 'синхронизир
 cfgset SNO; run SNO now >/dev/null
 check "не возить: на этот Mac ничего не пришло" test ! -e "$T/SNO/CLAUDE.md" -a ! -e "$T/SNO/agents"
 check "не возить: сессии приходят как раньше" test -f "$T/SNO/projects/-tmp-n/n1.jsonl"
+run SNC settings agents >/dev/null; run SNC now >/dev/null   # one file of several: the >50% stop is not what saves it
+check "снятый с выбора файл нигде не удалён" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test -f '$T/SNC/CLAUDE.md' && nhas SNC CLAUDE.md"
 run SNC settings CLAUDE.md >/dev/null; run SNC now >/dev/null
 check "снятая с выбора часть нигде не удалена" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test -f '$T/SNC/agents/a1.md' && nhas SNC agents/a1.md"
 echo SETTINGS=всё >> "$T/SNC/config/sessync/config"
 check "ошибка в config: синхронизация сообщает" not run SNC now
+check "ошибка в config: фоновая синхронизация оставляет её в статусе" grep -q "настройки не синхронизированы" "$(stf SNC error)"
 check "ошибка в config: status её называет" has SNC 'ошибка в config — нет такой части настроек: всё' status
 check "ошибка в config: сессии всё равно синхронизированы" grep -q "$(date +%F)" "$(stf SNC last)"
 run SNC settings CLAUDE.md >/dev/null
