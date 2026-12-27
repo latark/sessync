@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+- One project in different folders on different Macs: `~/work = WORK` in the config of one Mac and
+  `~/Projects = WORK` on the other, and a session from `~/work/site` opens from `~/Projects/site`; the
+  prompt history is translated the same way. The longest folder wins. What is already in the storage
+  moves to the name without loss or duplicates, also after an interruption. Paths that Claude Code
+  shortens with a hash work inside a named folder. The first pair raises the storage format to 5:
+  **update sessync on all Macs first** — versions 3.2.2 and older stop. Without pairs nothing changes.
 - `sessync conflicts --delete` no longer says «Копии удалены» when a copy could not be removed. It names each file
   it failed on with the reason, keeps the conflict mark, and exits with code 1; copies that were removed stay removed.
+- A sync no longer reports «sent 0, received 0» (in its summary, the log and `last`) when bash cannot create a
+  temporary file (a full disk) although files did travel.
 
 ## 3.2.2 — 2026-12-20
 

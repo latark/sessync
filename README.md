@@ -41,7 +41,8 @@ they ran, and deletes them after 30 days by default. It has no sync between comp
   already deleted.
 - **Shared prompt history** (the ↑ key) across your Macs.
 - **Different user names on different Macs are fine:** project folders are renamed to match each
-  Mac's home folder.
+  Mac's home folder. Projects kept in different folders (`~/work` here, `~/Projects` there) are fine
+  too, once you [give the folder a name](#different-user-names).
 
 ## How it compares
 
@@ -196,9 +197,34 @@ Claude Code names a project folder after the project's full path (`/Users/ann/wo
 `-Users-ann-work-site`). The storage remembers the home folder of the first Mac. On a Mac with
 another home folder (`/Users/bob`), sessync renames project folders on the way in and out, and fixes
 project paths in the prompt history the same way. The conversation itself stays as it was: old
-messages mention the other path, which doesn't get in the way of resuming. Projects outside the home
-folder need the same path on all Macs. Very long paths, which Claude Code shortens with a hash,
-can't be renamed.
+messages mention the other path, which doesn't get in the way of resuming. Very long paths, which
+Claude Code shortens with a hash, are renamed only inside a named folder (below).
+
+**The same projects in different folders** — `~/work/site` on one Mac, `~/Projects/site` on the
+other. Give the folder one name on every Mac, in `~/.config/sessync/config`:
+
+```
+# on the first Mac             # on the second Mac
+~/work = WORK                  ~/Projects = WORK
+```
+
+From the next sync a session from `~/work/site` is in `claude -r` in `~/Projects/site`, and the
+prompt history follows it. Projects outside the home folder work the same way (`/Volumes/ssd = SSD`).
+
+- A name is Latin letters, digits and `_`. The longest folder wins: with `~/work = WORK` and
+  `~/work/site = SITE`, everything under `~/work/site` is `SITE`. If a pair is wrong, sync stops and
+  says which one.
+- Sessions already in the storage move to the name by themselves, without loss or duplicates; an
+  interrupted move is finished by the next sync. A session open in Claude Code moves after it closes.
+- **Update sessync on all Macs before you write the first pair.** It raises the storage format, for
+  good: versions 3.2.2 and older then stop with "the storage is in a newer format than this version" and
+  change nothing.
+- A Mac without a pair for a name keeps those projects where the Mac that named the folder first has
+  them. On a Mac with a pair, sessions from the other Macs' folders of that name move too: if this
+  Mac's own `~/work` is something else, give it a name of its own.
+- Don't rename a name later on one Mac only: the two names would be two separate folders.
+- `memory/` folders and the contents of the sessions don't change. A session deleted right after the
+  move, before another Mac has synced, may come back from that Mac: delete it once more.
 
 ## Lighter old sessions
 
@@ -413,7 +439,14 @@ sessions deleted again.
 - **Format.** The storage format is recorded in a check file. When the format is newer than the
   installed version knows, that version stops instead of writing the old way. Format 3 came with
   `sessync forget`: a 2.x version would bring forgotten prompts back, so it stops. Format 4 came
-  with `sessync slim`: a 3.1 version would take a slimmed session for a conflict.
+  with `sessync slim`: a 3.1 version would take a slimmed session for a conflict. Format 5 comes with
+  the first folder name: a 3.2 version would show the named folders as they are in the storage.
+- **Folder names** (`~/work = WORK`). In the storage a project folder under a named one is
+  `@WORK-site` instead of `-Users-ann-work-site`, and in the prompt history the project is
+  `@WORK/site`; each Mac puts its own folder back. `folders/<name>/<folder>` marks remember which
+  folders a name stands for, so any Mac recognizes and moves what was sent before the pair. `~/work-old`
+  and `~/work/old` look the same in a folder name; the working folder written in the session tells them
+  apart. It also gives the whole path where Claude Code has shortened the name.
 - **Files on this Mac:** state in `~/.local/state/sessync/` (log, status-line marks, engine state,
   sessions waiting to be forgotten), settings in `~/.config/sessync/config`, search index in
   `~/.cache/sessync/find`.
