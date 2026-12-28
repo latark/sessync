@@ -45,8 +45,12 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    base and all tails), then deleted; no copy — no deletion. `sessync forget` (one session, by its
    id or `! sessync forget` typed by the user in it; confirmed or `-y` otherwise; only once it is
    closed) puts a mark into the storage (`forgotten/<id>`) before anything of it is deleted there;
-   its files go to the trash, its prompts too (`trash/<date>/history/<id>/<Mac>.jsonl`); a file that is neither in
-   the storage nor in its trash is copied there from this Mac before it is deleted (`keep_only`), and every
+   its files go to the trash, its prompts too (`trash/<date>/history/<id>/<Mac>.jsonl`); before a Mac
+   deletes its files, `keep_only` compares each with the storage and then with the latest copy in the
+   trash, by length and signature, never by name alone: a missing file goes there whole, missing lines
+   as a tail of that copy (or whole, if the copy is of an earlier day), a version that differs as
+   `<file>.conflictN`; can't look or copy — nothing is deleted. With sync off or failed, files go at once
+   only if `engine sync --sent` says the storage has them whole. Every
    Mac drops its copy and its prompts. Nothing of it is sent or received while the mark is there
    (resync and `deletes --undo` don't bring it back); only `sessync restore` takes the mark out,
    before putting the files back. `--now` is the one exception to the trash: the user asks for no

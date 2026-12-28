@@ -24,6 +24,12 @@
   that fails, it stays until the next sync. Before, it was gone for good. `forget --now` still leaves no copy, on any
   Mac and after a move: a second mark (`forgotten/<id>.now`) says so. Older versions don't see that mark, and a session
   they forgot with `--now` has none: another Mac that still has it may put a copy in the trash.
+- `sessync forget` no longer loses lines written on a Mac after its last sync when the trash already has a shorter
+  copy (the session was brought back and continued, or another Mac moved to a new storage first). The copy is compared
+  by length and signature, not by name: what it lacks is added to the trash, also on the other Macs, and
+  `sessync restore` brings back every line; a version that differs is kept as `<file>.conflict1`. While sync is off or
+  fails, a session that the storage may not have whole is no longer deleted at once: it waits for the next sync.
+  The storage format is the same. `forget --now` still leaves no copy, and with sync off its prompts are not kept.
 - Settings: when `settings.json` is a link to a file with another name, its previous version is kept too; only the last
   10 such copies (`.bak-sessync-…`) stay. A `secrets` folder, `*.token`, `id_dsa` and `id_ecdsa` count as secrets.
 - For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are
