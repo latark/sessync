@@ -30,6 +30,13 @@
   `sessync restore` brings back every line; a version that differs is kept as `<file>.conflict1`. While sync is off or
   fails, a session that the storage may not have whole is no longer deleted at once: it waits for the next sync.
   The storage format is the same. `forget --now` still leaves no copy, and with sync off its prompts are not kept.
+- `sessync forget` no longer loses a line written while the session is being deleted: right before a file goes, its
+  size and time are compared with what was checked. Changed — it stays, the command (or the sync) ends with an error
+  and the next sync finishes it. `sessync forget` now also ends with an error code when the sync failed and the
+  session stays here. Not for `--now`: no copy is wanted.
+- `sessync forget`: a link inside a session's folder that leads elsewhere on another Mac is kept too, as
+  `<link>.conflict1` in the trash; before, only its name was compared.
+- `sessync forget <id> --now` after a forget with sync off deletes the prompts kept on this Mac for the trash.
 - Settings: when `settings.json` is a link to a file with another name, its previous version is kept too; only the last
   10 such copies (`.bak-sessync-…`) stay. A `secrets` folder, `*.token`, `id_dsa` and `id_ecdsa` count as secrets.
 - For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are
