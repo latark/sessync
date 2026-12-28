@@ -14,6 +14,11 @@
   and was removed here, without a copy in the trash. Now the first sync with it joins both sides: sessions, prompt
   history and settings, nothing is deleted here or there, also if it is interrupted. Sessions forgotten with
   `sessync forget` stay forgotten. The same address with other keys changes nothing. An emptied storage is filled again.
+- sessync knows a storage by an id kept inside it, not only by its address and password. If the storage was emptied and
+  another Mac filled it again, if an rclone name leads to another account now, or if the address was changed before this
+  update, the first sync joins both sides and deletes nothing. The first updated Mac makes the id; the others keep
+  their state. The storage format is the same, older versions don't see the id. The README says what stays in the old
+  storage: the trash, the originals of slimmed sessions, unfinished deletions.
 - Settings: when `settings.json` is a link to a file with another name, its previous version is kept too; only the last
   10 such copies (`.bak-sessync-…`) stay. A `secrets` folder, `*.token`, `id_dsa` and `id_ecdsa` count as secrets.
 - For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are

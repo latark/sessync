@@ -61,8 +61,12 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    a tail starting inside the base can never attach again, and its data is with the Mac that sent
    it. Own off-chain tails are garbage only after the file was settled in this run.
    **The engine state is about one storage.** `$st/engine/storage` holds a hash of its address and of a
-   name encrypted with the password; `storage_check` compares it in every sync before the engine runs.
-   Another storage — the marks of forgotten sessions are copied there, the three state files and the
+   name encrypted with the password, and the storage's own id (`ss:id-<random>`; it is in `v1/`, so it goes
+   when the data goes); `storage_check` compares both in every sync before the engine runs. No id in the
+   storage — the first sessync makes it; two made at once both stay, and the recorded one among them means
+   the same storage. A state without an id (an older version) is kept only if nothing changed since the last
+   whole sync (`storage_same`: the config, rclone's config, the check file); any doubt means joining. An id
+   that can't be read is an error, not "no id". Another storage — the marks of forgotten sessions are copied there, the three state files and the
    copy of `history/` go, and the new address is written last: without a state the engine, the history
    and the settings only join. Never read the old state against another storage: what is missing
    there would be deleted here. Keys, region and provider are not part of it.
@@ -74,7 +78,8 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
 3. **Storage format.** crypt parameters and the layout — `v1/` (`projects/`, `history/`,
    `seg/<tree>/<file path>/<tail>`, `trash/<date>/…` (`history/<id>/<Mac>.jsonl` — prompts of a
    forgotten session; `settings/<path>` — deleted settings), `settings/<path in ~/.claude>` (a separate
-   tree, no `FORMAT` of its own: versions without it don't see it), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
+   tree, no `FORMAT` of its own: versions without it don't see it), `forgotten/<session id>`, `id-<32 hex>` (the
+   storage's own id, older versions don't see it), `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
    <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.zst` or `.xz`), `v1-check/keycheck`. The
    check file's first line (`cc-sync key check v1`, from the tool's old name) never changes; the
    second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 5 — `FORMAT_MAP` —

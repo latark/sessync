@@ -187,8 +187,10 @@ load_env() {
 
 # The state in $st/engine says what was last the same here and in the storage, so it holds for one storage only.
 # Read against another one, everything that is not there yet would count as deleted on another Mac. Which
-# storage it is about is in $st/engine/storage: a hash of the address and of a name encrypted with the
-# password (so the password itself is not in it). The keys, the region and the provider's name don't count.
+# storage it is about is in $st/engine/storage. Line 1 — a hash of the address and of a name encrypted with the
+# password (so the password itself is not in it); the keys, the region and the provider's name don't count.
+# Line 2 — the storage's own id: a file ss:id-<random>, made by the first sessync that finds none. The address
+# alone can't tell a storage that was emptied and filled again, or an rclone name that leads elsewhere now
 storage_id() {
   local n h
   n=$(rclone cryptdecode --reverse ss: sessync 2>>"$logf") || return 1
@@ -198,25 +200,66 @@ storage_id() {
   h=$(printf '%s\n' "$n" | shasum -a 256) || return 1
   printf '%s\n' "${h%% *}"
 }
-storage_known() {  # $1 — the storage the state is about; "-" — none: the next sync starts a new state
-  mkdir -p "$st/engine" && printf '%s\n' "$1" > "$st/engine/storage.tmp" && mv -f "$st/engine/storage.tmp" "$st/engine/storage"
+storage_known() {  # $1 — the storage the state is about, $2 — its id; $1 "-" — none: the next sync starts a new state
+  mkdir -p "$st/engine" && printf '%s\n' "$1" ${2:+"$2"} > "$st/engine/storage.tmp" && mv -f "$st/engine/storage.tmp" "$st/engine/storage"
+}
+storage_rec() { sed -n "$1p" "$st/engine/storage" 2>/dev/null; }   # line 1 — the hash, 2 — the id
+# When the last whole sync began (epoch): what it was done with was the storage of the state
+last_start() {
+  local e="" s="" _
+  [ -f "$st/last" ] && IFS=$'\t' read -r _ e _ _ s _ < "$st/last"
+  [[ $e =~ ^[0-9]+$ && $s =~ ^[0-9]+$ ]] && echo $((e - s))
+}
+# Nothing on this Mac that says where the storage is has changed since then: the files given, and rclone's config
+# for a storage named there. By the time of the inode: a file copied or moved into place may have an old date
+places_same() {
+  local since f c
+  since=$(last_start) || return 1
+  if [ "$STORAGE" = rclone ]; then
+    f=$(rclone config file 2>>"$logf" | tail -1)
+    [ -e "$f" ] && set -- "$@" "$f"
+  fi
+  for f in "$@"; do
+    c=$(stat -L -f %c "$f") && [ "$c" -lt "$since" ] || return 1
+  done
+}
+# A state without the storage's id (an older version wrote it): is this still the storage of the last sync? The
+# places above, and the check file: a storage filled again has a new one. Any doubt — no: joining deletes nothing.
+# Asked before the first request of a sync (rclone renews tokens in its config) and before check_key writes
+storage_same() {
+  local k
+  if [ -f "$st/engine/storage" ]; then places_same; else places_same "$conf"; fi || return 1
+  k=$(TZ=UTC rclone lsf --format t ssk:keycheck 2>>"$logf") && k=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$k" +%s 2>/dev/null) || return 1
+  [ "$k" -lt "$(last_start)" ]
 }
 # Before setup changes anything: a state left by a version that didn't write down its storage is about the
-# storage set up now. Can't tell which — then the next sync joins, it deletes nothing
+# storage set up now, unless that was changed after its last sync. Can't tell — then the next sync joins, it
+# deletes nothing
 storage_note() {
   local id
   [ -d "$st/engine" ] && [ ! -f "$st/engine/storage" ] || return 0
-  id=$(load_env && storage_id) || id=-
+  id=$(load_env && places_same "$conf" && storage_id) || id=-
   storage_known "$id"
 }
-# Another storage since the last sync: without a state the sync joins both sides and deletes nothing, and
-# writes down only what is the same here and there, so it can be interrupted. Deletions that were still to
-# finish in the old storage (pending) go with the state. The new storage must know the forgotten sessions
-# first, or another Mac would bring them back. The new address is written last: stopped halfway, this runs again
+# Another storage since the last sync, or no way to be sure it is the same: without a state the sync joins both
+# sides and deletes nothing, and writes down only what is the same here and there, so it can be interrupted.
+# Deletions that were still to finish in the old storage (pending) go with the state. The new storage must know the
+# forgotten sessions first, or another Mac would bring them back. What storage it is is written last: stopped
+# halfway, this runs again. Two Macs may each make an id at once: both stay, and the storage is the same while the
+# one written down here is among them.
+# $1 — not empty: storage_same said yes. Fails with 2 if the id can't be read or written: that is not "no id"
 storage_check() {
-  local id sid d="$st/engine/work-forgotten"
+  local id sid ids own rc d="$st/engine/work-forgotten"
   id=$(storage_id) || return 1
-  if [ -f "$st/engine/storage" ] && [ "$(cat "$st/engine/storage")" != "$id" ]; then
+  ids=$(rclone lsf --files-only ss: 2>>"$logf"); rc=$?
+  [ $rc -eq 0 ] || [ $rc -eq 3 ] || return 2   # 3 — no such folder yet
+  ids=$(printf '%s\n' "$ids" | grep -Ex 'id-[0-9a-f]{32}')
+  own=$(storage_rec 2)
+  if [ -n "$own" ]; then
+    [ "$(storage_rec 1)" = "$id" ] && printf '%s\n' "$ids" | grep -qx "$own" && return 0
+  elif [ -n "${1:-}" ] && { [ ! -f "$st/engine/storage" ] || [ "$(storage_rec 1)" = "$id" ]; }; then own=same
+  fi
+  if [ "$own" != same ] && [ -d "$st/engine" ]; then
     if [ -s "$st/forgotten-all" ]; then
       rm -rf "$d"; mkdir -p "$d" || return 1
       while IFS= read -r sid; do
@@ -228,11 +271,14 @@ storage_check() {
     # The prompts of all Macs are in history.jsonl; history/ is a copy of the old storage's files, and what
     # is in it counts as sent
     rm -f "$st/engine/projects.json" "$st/engine/history.json" "$st/engine/settings.json" "$st/history/"*.jsonl || return 1
-    log "$(t "another storage: this sync joins it with this Mac and deletes nothing" \
-      "другое хранилище: эта синхронизация объединяет его с этим Mac и ничего не удаляет")"
-  elif [ -f "$st/engine/storage" ]; then return 0
+    log "$(t "another storage, or not sure it is the same: this sync joins it with this Mac and deletes nothing" \
+      "другое хранилище или нет уверенности, что прежнее: эта синхронизация объединяет его с этим Mac и ничего не удаляет")"
   fi
-  storage_known "$id"
+  if [ -z "$ids" ]; then
+    ids="id-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    printf 'sessync storage id\n' | rclone rcat "ss:$ids" 2>>"$logf" || return 2
+  fi
+  storage_known "$id" "${ids%%$'\n'*}"
 }
 
 # Claude Code names a project folder after its path: every non-alphanumeric character becomes "-"
@@ -292,7 +338,7 @@ check_key() {
     fi
     # The storage of the last sync, emptied since: the state is no longer about it. Before the check file: with it the
     # storage no longer looks empty
-    if [ -d "$st/engine" ] && { [ ! -f "$st/engine/storage" ] || [ "$(cat "$st/engine/storage")" = "$(storage_id)" ]; }; then
+    if [ -d "$st/engine" ] && { [ ! -f "$st/engine/storage" ] || [ "$(storage_rec 1)" = "$(storage_id)" ]; }; then
       storage_known - || return 1
     fi
     h=${HOME%/} f=$FORMAT
@@ -804,11 +850,16 @@ sync_locked() {
     return 1
   fi
   if ! load_env; then set_error "$(t "not set up (sessync setup)" "не настроено (sessync setup)")"; return 1; fi
+  local same="" d rc
+  [ -n "$(storage_rec 2)" ] || { [ -d "$st/engine" ] && storage_same && same=1; }
   check_key || return 1
   # Storages have no folders, so this does nothing there; the local "storage" of the tests needs them
-  local d
   for d in projects history seg/projects seg/history trash forgotten slim originals; do rclone mkdir "ss:$d" 2>/dev/null; done
-  if ! storage_check; then
+  storage_check "$same"; rc=$?
+  if [ $rc -eq 2 ]; then
+    set_error "$(t "could not read or write the storage's id, will retry — sessync log" "не удалось прочитать или записать id хранилища, повторю позже — sessync log")"
+    return 1
+  elif [ $rc -ne 0 ]; then
     set_error "$(t "could not switch to another storage, will retry — sessync log" "не удалось перейти на другое хранилище, повторю позже — sessync log")"
     return 1
   fi
@@ -819,7 +870,7 @@ sync_locked() {
 
   # resync — delete nothing, bring back what is missing (retention fixed, deletes --undo);
   # apply — delete even if there are many deletions (deletes --apply)
-  local kind="" mode=normal res rc map=()
+  local kind="" mode=normal res map=()
   [ -f "$st/engine/projects.json" ] || kind=$(t "first sync" "первая синхронизация")
   [ -n "$FORCE_RESYNC" ] && { mode=resync; kind=${kind:-$RESYNC_KIND}; }
   [ -n "$APPLY_DELETES" ] && mode=apply

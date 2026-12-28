@@ -115,7 +115,20 @@ clears the clipboard at the end. The Passwords entry reaches your other devices 
 3. `sessync` — downloads all sessions.
 
 To move to another storage, run `sessync setup --storage` on each Mac, in any order. The first sync with
-it joins both sides and deletes nothing.
+it joins both sides and deletes nothing. The same happens if the storage at the old address was emptied and filled
+again: sessync knows a storage by an id kept inside it. (A storage put back from an older backup has the same id, so
+what is missing from the backup counts as deleted.)
+
+Before the move, run `sessync` on every Mac, one after another. What the old storage keeps does not move:
+
+- the trash — `sessync restore` from it no longer works, so restore what you need first;
+- the originals of slimmed sessions (`sessync slim`) — the slimmed ones move;
+- deletions that were not finished there, also those of `sessync forget --now`: such a session is not brought back,
+  but its files may stay in the old storage until you empty it.
+
+A session brought back with `sessync restore` on one Mac may be forgotten again if another Mac has not synced since:
+it moves with its old list of forgotten sessions, and sessync can't tell a session that was brought back from one that
+some Mac has not deleted yet. It then goes to the trash of the new storage: `sessync restore` brings it back.
 
 ## Usage
 
@@ -395,6 +408,7 @@ in [SECURITY.md](SECURITY.md).
 | `settings.json can't be read` | `~/.claude/settings.json` has an error; `jq . ~/.claude/settings.json` shows where |
 | `did not finish (code …)` | usually the network; sessync retries by itself, details in `sessync log` |
 | `could not switch to another storage` | the new storage can't be written to: check the keys; sessync retries by itself and deletes nothing |
+| `could not read or write the storage's id` | the network or the rights of the key; sessync retries by itself and deletes nothing |
 | `stopped: too many deletions` | `sessync deletes` shows what was deleted and where; by mistake — `--undo`, on purpose — `--apply` |
 | `settings not synced` | the sessions are fine, only the settings are not: `sessync log` names the file |
 | `settings stopped: too many deletions` | more than half of the settings disappeared: `sessync deletes`, then `--undo` or `--apply` |

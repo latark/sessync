@@ -1624,6 +1624,7 @@ check "опустошённое хранилище наполняется зан
 check "и здесь ничего не удалено" test -f "$T/NC/projects/-tmp-n/onlya.jsonl" -a -f "$T/NC/agents/onlya.md"
 check "в хранилище снова всё" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; nhas NC agents/onlya.md && at NC 'rclone lsf -R --files-only ss:projects' | grep -q onlya.jsonl"
 # Состояние от прежней версии (без записи о хранилище), адрес тот же: удаления ходят как раньше
+sleep 1; run NC now >/dev/null   # последняя сверка — позже, чем заведено хранилище
 rm "$(stf NC engine/storage)" "$T/NC/agents/c2.md" "$T/NC/projects/-tmp-n/c2.jsonl"; run NC now >/dev/null
 check "обновление версии — не смена хранилища" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test ! -e '$T/NC/agents/c2.md' && ! nhas NC agents/c2.md && ! at NC 'rclone lsf -R --files-only ss:projects' | grep -q c2.jsonl"
 # Нельзя перенести метки забытых — на новое хранилище не переходим, запись о прежнем остаётся
@@ -1637,6 +1638,86 @@ check "ошибка названа" contains "$(stf NC error)" "не удало�
 check "запись о хранилище прежняя, состояние цело" test "$(stid NC)" = "$was" -a -f "$(stf NC engine/projects.json)"
 chmod u+w "$T/s3/bfail/v1/$fdir"; run NC now >/dev/null
 check "потом метка на месте" sh -c "$(declare -f at); T='$T' here='$here'; at NC 'rclone lsf ss:forgotten' | grep -qx $N1"
+
+echo "== Смена хранилища: прежнее оно или нет, говорит его id, а не адрес"
+ids() { at "$1" "rclone lsf --files-only ss:" | grep '^id-'; }
+noid() { local f; f=$(stf "$1" engine/storage); sed -n 1p "$f" > "$f.1"; mv "$f.1" "$f"; }   # запись версии без id
+idgone() { local i; for i in $(ids "$1"); do at "$1" "rclone deletefile ss:$i"; done; }        # хранилище версии без id
+rhas() { local m=$1 i; shift; for i in "$@"; do test -f "$T/$m/projects/-tmp-r/$i.jsonl" || return 1; done; }
+rnot() { test ! -e "$T/$1/projects/-tmp-r/$2.jsonl"; }
+mkdir -p "$T/s3/bid"; swset RA RB; goto RA bid; goto RB bid
+for i in 1 2 3 4 5 6; do say RA -tmp-r r$i "общая $i"; done
+run RA now >/dev/null; run RB now >/dev/null
+check "id в хранилище один, записан на обоих Mac" sh -c "test \"$(ids RA)\" = '$(sed -n 2p "$(stf RA engine/storage)")' -a '$(stid RA)' = '$(stid RB)'"
+# Опустошили (целиком или только данные), другой Mac наполнил по тому же адресу; onlyr он не видел
+for w in bid bid/v1; do
+  say RA -tmp-r onlyr "RB этого не видел $w"; run RA now >/dev/null; was=$(stid RA)
+  rm -rf "$T/s3/$w"; mkdir -p "$T/s3/$w"; rm -f "$T/RB/projects/-tmp-r/onlyr.jsonl" "$(stf RB engine/projects.json)"
+  run RB now >/dev/null
+  check "опустошено ($w) и наполнено другим Mac: сверка проходит" run RA now
+  check "($w) ничего не удалено, id новый" sh -c "$(declare -f rhas); T='$T'; rhas RA onlyr r1 r6 && test '$(stid RA)' != '$was'"
+  run RB now >/dev/null; check "($w) другой Mac получил недостающее" rhas RB onlyr
+done
+# Два Mac завели id одновременно: в хранилище оба, у каждого записан свой
+at RA "printf 'x\n' | rclone rcat ss:id-00000000000000000000000000000000"
+rm "$T/RA/projects/-tmp-r/r1.jsonl"; run RA now >/dev/null; run RB now >/dev/null
+check "два id сразу — хранилище прежнее, удаление дошло" sh -c "$(declare -f rnot); T='$T'; rnot RA r1 && rnot RB r1"
+# Хранилище и состояние версии без id: первый Mac заводит id, ни один не начинает состояние заново
+sleep 1; run RA now >/dev/null; run RB now >/dev/null; idgone RA; noid RA; rm "$(stf RB engine/storage)"
+rm "$T/RA/projects/-tmp-r/r2.jsonl"; run RA now >/dev/null
+rm "$T/RB/projects/-tmp-r/r3.jsonl"; run RB now >/dev/null; run RA now >/dev/null
+check "обновление по очереди: удаления с обоих Mac дошли" sh -c "$(declare -f rnot); T='$T'; for m in RA RB; do rnot \$m r2 && rnot \$m r3 || exit 1; done"
+check "и id один" sh -c "test '$(ids RA | grep -c .)' = 1 -a '$(stid RA)' = '$(stid RB)'"
+# id не прочитать: ошибка, а не «id нет»
+was=$(stid RA); wasid=$(ids RA); chmod u-r "$T/s3/bid/v1"
+check "id не прочитать: ошибка" not run RA now
+check "и она названа" contains "$(stf RA error)" "id хранилища"
+chmod u+r "$T/s3/bid/v1"
+check "состояние и id прежние" test "$(stid RA)" = "$was" -a "$(ids RA)" = "$wasid" -a -f "$(stf RA engine/projects.json)"
+rm -f "$T/RA/projects/-tmp-r/r4.jsonl"; check "id читается: сверка проходит" run RA now
+check "и удаление не отменилось" rnot RA r4
+# id не записать: ошибка, повтор его заводит
+idgone RA; chmod u-w "$T/s3/bid/v1"
+check "id не записать: ошибка" not run RA now
+check "и она названа тоже" contains "$(stf RA error)" "id хранилища"
+chmod u+w "$T/s3/bid/v1"; run RA now >/dev/null
+check "повтор заводит id" test "$(ids RA)" = "$(sed -n 2p "$(stf RA engine/storage)")"
+# Копия хранилища по другому адресу: id тот же, но в ней нет того, что пришло позже
+mkdir -p "$T/s3/bid3"; cp -R "$T/s3/bid/." "$T/s3/bid3/"; say RA -tmp-r onlyr3 "позже копии"; run RA now >/dev/null
+rm -rf "$T/RE"; cp -Rp "$T/RA" "$T/RE"; goto RE bid3; run RE now >/dev/null
+check "копия хранилища по новому адресу: ничего не удалено" rhas RE onlyr3 onlyr r5 r6
+rm "$T/RA/projects/-tmp-r/onlyr3.jsonl"; run RA now >/dev/null
+# Наполнено заново ещё при версии без id: его нет ни в хранилище, ни в записи, но контрольный файл новее сверки
+say RA -tmp-r onlyr2 "RB не видел"; run RA now >/dev/null; sleep 1
+rm -rf "$T/s3/bid"; mkdir -p "$T/s3/bid"; run RB now >/dev/null; idgone RB; noid RA
+run RA now >/dev/null; check "наполнено заново до обновления: ничего не удалено" rhas RA onlyr2 onlyr r5 r6
+# Адрес сменили ещё на старой версии; новое хранилище старше последней сверки с прежним
+mkdir -p "$T/s3/bid2"; swset RC; goto RC bid2; mkdir -p "$T/RC/projects/-tmp-r"
+cp "$T/RA/projects/-tmp-r/"{onlyr,r5,r6}.jsonl "$T/RC/projects/-tmp-r/"; run RC now >/dev/null
+sleep 1; run RA now >/dev/null; rm -rf "$T/RE"; cp -Rp "$T/RA" "$T/RE"; noid RE
+rm "$(stf RA engine/storage)"; goto RA bid2
+src2() { CLAUDE_CONFIG_DIR="$T/$1" XDG_CONFIG_HOME="$T/$1/config" XDG_STATE_HOME="$T/$1/state" bash -c "source '$here/bin/sessync' version >/dev/null; $2"; }
+rm -rf "$T/RD"; cp -Rp "$T/RA" "$T/RD"; goto RD bid; sleep 1; run RD now >/dev/null; sleep 1; rm "$(stf RD engine/storage)"
+sleep 1; check "адрес не менялся: хранилище прежнее" src2 RD 'load_env && storage_same'
+mv "$(stf RD last)" "$T/RD.last"
+check "ни одной целой сверки не записано: уверенности нет" not src2 RD 'load_env && places_same "$conf"'
+mv "$T/RD.last" "$(stf RD last)"; goto RD bid2; src2 RD storage_note
+check "setup после этого не считает новое хранилище прежним" test "$(stid RD)" = -
+run RA now >/dev/null; check "адрес сменён до обновления: ничего не удалено" rhas RA onlyr2 onlyr r5 r6
+goto RE bid2; at RE "rclone deletefile ss:projects/-tmp-r/onlyr2.jsonl"
+run RE now >/dev/null; check "и при записи об адресе без id" rhas RE onlyr2 onlyr r5 r6
+# Имя rclone то же, а ведёт в другое место
+for m in XA XB; do mac $m; printf 'STORAGE=rclone\nREMOTE=al:sessync\n' > "$T/$m/config/sessync/config"; done
+alias_to() { mkdir -p "$T/al/$1"; printf '[al]\ntype = alias\nremote = %s\n' "$T/al/$1" > "$RCLONE_CONFIG"; }
+alias_to one; for i in 1 2 3 4; do say XA -tmp-r x$i "общая $i"; done
+run XA now >/dev/null; run XB now >/dev/null
+alias_to two; run XB now >/dev/null; sleep 1; alias_to one; sleep 1
+say XA -tmp-r onlyx "только в первом"; run XA now >/dev/null
+rm -rf "$T/XC"; cp -Rp "$T/XA" "$T/XC"; noid XC; alias_to two
+run XA now >/dev/null; check "имя rclone ведёт в другое хранилище: ничего не удалено" rhas XA onlyx x1 x4
+at XA "rclone deletefile ss:projects/-tmp-r/onlyx.jsonl"
+run XC now >/dev/null; check "и при состоянии версии без id" rhas XC onlyx x1 x4
+: > "$RCLONE_CONFIG"
 
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }
