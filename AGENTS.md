@@ -12,6 +12,8 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
   trash, mass-deletion guard, tail compaction, home-folder mapping. Details — its docstring.
 - `lib/maps.py` — folder names shared by all Macs (`~/work = WORK` in the config): a project folder or
   a history path here ↔ in the storage; the engine, `find` and `bin/sessync` all go through its `Map`.
+- `lib/settings.py` — Claude Code's settings, only if chosen (`SETTINGS` in the config, off by default):
+  a three-way comparison of files (here, `ss:settings/`, the last seen state). Details — its docstring.
 - `lib/find.py` — `sessync find`: an index of the conversations in `~/.cache/sessync/find`, reads
   only what was appended (by offset and inode); `--raw` also searches `~/.cache/sessync/full/`.
 - `lib/slim.py` — slimming a transcript and checking it against the original (pure functions);
@@ -58,9 +60,15 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    Under a new base, off-chain tails go too: the file only grows (shorter is always a conflict), so
    a tail starting inside the base can never attach again, and its data is with the Mac that sent
    it. Own off-chain tails are garbage only after the file was settled in this run.
+   **Settings** (`lib/settings.py`) follow the same rules: off unless chosen, `check_key` first, a copy in
+   the trash before a deletion in the storage, their own 50% guard (`deletes-stop` holds `settings`),
+   a conflict keeps both versions, a deletion loses to a change, turning a part off deletes nothing.
+   Secrets (`SECRET`), `settings.local.json` and `plugins` travel only if named. In `settings.json` the
+   sessync hooks and `cleanupPeriodDays` never leave a Mac and never come from another.
 3. **Storage format.** crypt parameters and the layout — `v1/` (`projects/`, `history/`,
    `seg/<tree>/<file path>/<tail>`, `trash/<date>/…` (`history/<id>/<Mac>.jsonl` — prompts of a
-   forgotten session), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
+   forgotten session; `settings/<path>` — deleted settings), `settings/<path in ~/.claude>` (a separate
+   tree, no `FORMAT` of its own: versions without it don't see it), `forgotten/<session id>`, `slim/<file path>/<L0:016d>-<sig0:32>-<L1:016d>-
    <sig1:32>-<date>` — an empty mark, `originals/<date>/<file path>.zst` or `.xz`), `v1-check/keycheck`. The
    check file's first line (`cc-sync key check v1`, from the tool's old name) never changes; the
    second is the format (`FORMAT`; 4 — `FORMAT_SLIM` — only once a Mac slims, 5 — `FORMAT_MAP` —
@@ -90,7 +98,8 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
 5. **Files in `~/.local/state/sessync/`** are a contract with users' status lines: `error` (one
    line, in the interface language), `conflicts` (a number), `off` (a mark), `last` (tab-separated
    fields: time, epoch, sent, received, seconds, kind; only the last may be empty). Machine checks
-   use marks, not texts (`deletes-stop`). Changing them — update `statusline`, both READMEs, and say
+   use marks, not texts (`deletes-stop`: `settings` inside — the stop is about the settings).
+   `settings-conflicts` lists the copies of settings; `conflicts` and `last` count settings too. Changing them — update `statusline`, both READMEs, and say
    so in CHANGELOG.
 6. **Background only while `claude` is open**: SessionStart/SessionEnd hooks and `_loop`, which ends
    by itself when there is no `claude` process. No launchd, cron or login items. The state is

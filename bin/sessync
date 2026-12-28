@@ -5,6 +5,7 @@
 # What: ~/.claude/projects (transcripts, their attachments, subagent sessions; not memory/ folders)
 # and ~/.claude/history.jsonl (prompt history, merged line by line). Transcripts and history are only
 # appended to, so only the appended lines travel; attachments go whole (lib/engine.py over rclone crypt).
+# Only if asked for (sessync settings, SETTINGS in the config): Claude Code's settings (lib/settings.py).
 # When: Claude Code hooks at session start and end, plus every 10 minutes while any claude is open.
 # When the last claude closes, the background loop ends by itself.
 set -u
@@ -44,12 +45,12 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH:/usr/bin:/bin:/usr/sbin:/sbi
 PY=${SESSYNC_PYTHON:-python3}   # python 3.9 or newer; the tests also run /usr/bin/python3
 
 STORAGE="" PROVIDER=Other ENDPOINT="" REGION="" BUCKET="" REMOTE="" INTERVAL=600
-KEYCHAIN_SERVICE=sessync TRASH_DAYS=30 UI_LANG="" RESUME_CHECK=on SLIM_DAYS=0 ORIGINALS_DAYS=365
+KEYCHAIN_SERVICE=sessync TRASH_DAYS=30 UI_LANG="" RESUME_CHECK=on SLIM_DAYS=0 ORIGINALS_DAYS=365 SETTINGS=off
 if [ -f "$conf" ]; then
   while IFS='=' read -r k v; do
     v=${v%\"}; v=${v#\"}
     case "$k" in
-      STORAGE|PROVIDER|ENDPOINT|REGION|BUCKET|REMOTE|INTERVAL|KEYCHAIN_SERVICE|TRASH_DAYS|RESUME_CHECK|SLIM_DAYS|ORIGINALS_DAYS) printf -v "$k" '%s' "$v" ;;
+      STORAGE|PROVIDER|ENDPOINT|REGION|BUCKET|REMOTE|INTERVAL|KEYCHAIN_SERVICE|TRASH_DAYS|RESUME_CHECK|SLIM_DAYS|ORIGINALS_DAYS|SETTINGS) printf -v "$k" '%s' "$v" ;;
       LANGUAGE) UI_LANG=$v ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$conf")
@@ -339,6 +340,67 @@ host_id() {
 }
 
 engine() { "$PY" -I "$LIB/engine.py" "$@"; }
+
+# Claude Code's settings (SETTINGS in the config: off, all, or parts) — a tree of its own in the storage,
+# ss:settings. Off: nothing is read, nothing is written
+settings() { "$PY" -I "$LIB/settings.py" "$@"; }
+settings_off() { [ -z "$SETTINGS" ] || [ "$SETTINGS" = off ]; }
+# Copies of settings that changed on two Macs, those still there (projects/ is searched, the settings are not)
+settings_copies() {
+  local f
+  [ -f "$st/settings-conflicts" ] || return 0
+  sort -u "$st/settings-conflicts" | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done
+  return 0
+}
+# After the sessions, in the same run; adds to its counts (up down bup bdown of sync_locked).
+# Codes: 1 — failed, 3 — too many deletions
+SETTINGS_MODE=""   # deletes --undo / --apply for the settings
+sync_settings() {
+  local out rc u d bu bd mode=${SETTINGS_MODE:-normal}
+  if settings_off; then rm -f "$st/engine/settings.json"; return 0; fi
+  # Lost with ~/.claude or with settings.json: as for the sessions, this run deletes nothing
+  [ -n "$FORCE_RESYNC" ] && mode=resync
+  rclone mkdir ss:settings 2>/dev/null
+  : > "$st/deleted.txt"
+  out=$(settings sync "$SETTINGS" "$cfg" ss:settings "$st/engine/settings.json" --home "$HOME" --canon "$HOME_CANON" \
+    --work "$st/engine/work-settings" --trash "ss:trash/$(today)/settings" --mode "$mode" \
+    --deleted-out "$st/deleted.txt" --conflicts-out "$st/settings-conflicts" --log "$st/run.log" 2>>"$st/run.log"); rc=$?
+  [ $rc -eq 0 ] || return $rc
+  read -r u d bu bd < <(printf '%s\n' "$out")   # not <<<, as in conflicts --delete
+  up=$((up + ${u:-0})) down=$((down + ${d:-0})) bup=$((bup + ${bu:-0})) bdown=$((bdown + ${bd:-0}))
+}
+# One line for status and setup
+settings_line() {
+  local v n bytes
+  if ! v=$(settings parts -- "$SETTINGS" 2>&1); then say "Settings: error in the config — $v" "Настройки: ошибка в config — $v"; return 1; fi
+  if [ "$v" = off ]; then
+    say "Settings of Claude Code: not synced (turn on: sessync settings all)" \
+      "Настройки Claude Code: не синхронизируются (включить: sessync settings all)"
+    return 0
+  fi
+  read -r n bytes < <(settings show "$v" "$cfg" 2>/dev/null)
+  say "Settings of Claude Code: synced — $v (files: ${n:-?}, $(kb "${bytes:-0}"))" \
+    "Настройки Claude Code: синхронизируются — $v (файлов ${n:-?}, $(kb "${bytes:-0}"))"
+}
+# Write the choice to the config. $1 — off, all, or parts; a mistake changes nothing
+settings_set() {
+  local v
+  v=$(settings parts -- "$1" 2>&1) || { printf '%s\n' "$v"; return 1; }
+  mkdir -p "$(dirname "$conf")"
+  { grep -v '^SETTINGS=' "$conf" 2>/dev/null; echo "SETTINGS=$v"; } > "$conf.tmp" && cat "$conf.tmp" > "$conf" \
+    || { rm -f "$conf.tmp"; say "Could not write ${conf/#$HOME/~}" "Не удалось записать ${conf/#$HOME/~}"; return 1; }
+  rm -f "$conf.tmp"
+  SETTINGS=$v
+}
+# ~/.claude in git already: two tools would carry the same files
+settings_git() {
+  local g
+  g=$(settings git "$cfg" 2>/dev/null) || return 0
+  say "!! These settings are already in git (${g/#$HOME/~}). Keep one way: git, or sessync — with both, a sync" \
+    "!! Эти настройки уже лежат в git (${g/#$HOME/~}). Выберите что-то одно, git или sessync: вместе"
+  say "   from another Mac shows up in git as your own uncommitted change." \
+    "   правка с другого Mac выглядит в git как ваше незакоммиченное изменение."
+}
 
 # Prompt history. Each Mac has its own file in the storage, ss:history/<host_id>.jsonl, which is
 # only appended to: its own new prompts go there, and only they travel. The "project" field holds a
@@ -748,10 +810,12 @@ sync_locked() {
   [ $rc -eq 0 ] && read -r up down bup bdown < <(printf '%s\n' "$res")   # not <<<, as in conflicts --delete
   [ $rc -eq 0 ] && forget_settle
   merge_history || hist_ok=""
+  local set_rc=0
+  [ $rc -eq 0 ] && { sync_settings; set_rc=$?; }
   cat "$st/run.log" >> "$logf"
 
   # A session went two ways on two Macs: the other branch is a session of its own now
-  local n fid title
+  local n k fid title
   while IFS=$'\t' read -r fid title; do
     [ -n "$fid" ] || continue
     notify "$(t "«${title}» went two ways on two Macs. The other branch is a separate session: claude -r $fid" \
@@ -762,10 +826,17 @@ sync_locked() {
     tail -n 50 "$st/forks" > "$st/forks.tmp" && mv -f "$st/forks.tmp" "$st/forks"
   fi
   n=$(find "$cfg/projects" -name '*.conflict[0-9]*' -not -path '*/memory/*' 2>/dev/null | wc -l | tr -d ' ')
+  k=$(settings_copies | wc -l | tr -d ' ')
+  n=$((n + k))
   if [ "$n" -gt 0 ]; then
-    [ "$(head -1 "$st/conflicts" 2>/dev/null)" = "$n" ] \
-      || notify "$(t "A session changed on two Macs: $n copies. Review: sessync conflicts" \
+    if [ "$(head -1 "$st/conflicts" 2>/dev/null)" = "$n" ]; then :
+    elif [ "$k" -gt 0 ]; then
+      notify "$(t "Files changed on two Macs: $n copies, $k of them settings. Review: sessync conflicts" \
+        "Файлы менялись на двух Mac: копий $n, из них настроек $k. Разобрать: sessync conflicts")"
+    else
+      notify "$(t "A session changed on two Macs: $n copies. Review: sessync conflicts" \
         "Сессия менялась на двух Mac: копий $n. Разобрать: sessync conflicts")"
+    fi
     echo "$n" > "$st/conflicts"
   else
     rm -f "$st/conflicts"
@@ -774,7 +845,7 @@ sync_locked() {
   local secs=$(( $(date +%s) - t0 ))
   if [ $rc -ne 0 ]; then
     if [ $rc -eq 3 ]; then
-      touch "$st/deletes-stop"
+      : > "$st/deletes-stop"
       set_error "$(t "stopped: too many deletions — sessync deletes" "остановлено: слишком много удалений — sessync deletes")"
     else
       set_error "$(t "did not finish (code $rc), will retry — sessync log" "не завершилась (код $rc), повторю позже — sessync log")"
@@ -782,7 +853,15 @@ sync_locked() {
     return 1
   fi
   [ -n "$hist_ok" ] || { set_error "$(t "prompt history not synced — sessync log" "история промптов не синхронизирована — sessync log")"; return 1; }
-  rm -f "$st/error" "$st/deletes-stop"
+  # The settings failed, the sessions are synced: the error stays, the time of the sync is written
+  if [ $set_rc -eq 0 ]; then rm -f "$st/error" "$st/deletes-stop"
+  elif [ $set_rc -eq 3 ]; then
+    echo settings > "$st/deletes-stop"
+    set_error "$(t "settings stopped: too many deletions — sessync deletes" "настройки остановлены: слишком много удалений — sessync deletes")"
+  else
+    rm -f "$st/deletes-stop"
+    set_error "$(t "settings not synced — sessync log" "настройки не синхронизированы — sessync log")"
+  fi
   clean_trash || log "$(t "trash: cleanup failed, will retry tomorrow" "корзина: очистка не удалась, повторю завтра")"
   clean_originals || log "$(t "originals: cleanup failed, will retry tomorrow" "оригиналы: очистка не удалась, повторю завтра")"
   # Contract with status lines: time, epoch, sent, received, seconds, kind.
@@ -791,6 +870,7 @@ sync_locked() {
     "$kind" > "$st/last"
   log "$(t "done: sent $up ($(kb "$bup")), received $down ($(kb "$bdown")), $secs s${kind:+, $kind}" \
     "готово: отправлено $up ($(kb "$bup")), получено $down ($(kb "$bdown")), $secs с${kind:+, $kind}")"
+  [ $set_rc -eq 0 ]
 }
 
 kb() { echo "$(( ($1 + 1023) / 1024 )) $(t KB КБ)"; }
@@ -959,6 +1039,8 @@ sessync — сессии Claude Code на всех ваших Mac, через в
                        в течение 30 дн. её можно вернуть (restore), --now удаляет сразу насовсем;
                        ! sessync forget внутри сессии удаляет её саму после выхода
   sessync deletes      если синхронизация остановилась из-за массового удаления: --undo / --apply
+  sessync settings     настройки Claude Code между Mac: off — не возить (так по умолчанию), all — все,
+                       или части: sessync settings CLAUDE.md skills agents (sessync settings -h)
   sessync slim         облегчить старые сессии: текст переписки остаётся, объёмный вывод инструментов
                        и картинки — нет; оригинал хранится год (sessync slim -h)
   sessync original ID  достать оригинал облегчённой сессии из хранилища
@@ -983,6 +1065,8 @@ sessync — Claude Code sessions on all your Macs, through storage you own, encr
                        restore can bring it back within 30 days, --now deletes it for good at once;
                        ! sessync forget inside a session deletes it once you leave it
   sessync deletes      sync stopped because of a mass deletion: --undo / --apply
+  sessync settings     Claude Code settings between Macs: off — not synced (the default), all, or parts:
+                       sessync settings CLAUDE.md skills agents (sessync settings -h)
   sessync slim         make old sessions lighter: the conversation stays, bulky tool output and images
                        go; the original is kept for a year (sessync slim -h)
   sessync original ID  get the original of a slimmed session from the storage
@@ -1269,6 +1353,7 @@ case "${1:-now}" in
         say "Folder name: $path = $n" "Имя папки: $path = $n"
       done
     fi
+    settings_line
     sessions=$(find "$cfg/projects" -name '*.jsonl' -not -path '*/subagents/*' -not -path '*/memory/*' 2>/dev/null | wc -l | tr -d ' ')
     say "Here: $sessions sessions, $(du -sh "$cfg/projects" 2>/dev/null | cut -f1)" "Локально: сессий $sessions, $(du -sh "$cfg/projects" 2>/dev/null | cut -f1)"
     if [ "$STORAGE" = s3 ] && [ -n "$BUCKET" ] && [ -z "$TEST_REMOTE" ]; then
@@ -1304,7 +1389,7 @@ print(("  из них дописанные части сессий (хвосты
   log) tail -n "${2:-40}" "$logf" 2>/dev/null || say "No log yet" "Журнала ещё нет" ;;
 
   conflicts)
-    files=$(find "$cfg/projects" -name '*.conflict[0-9]*' -not -path '*/memory/*' 2>/dev/null)
+    files=$(find "$cfg/projects" -name '*.conflict[0-9]*' -not -path '*/memory/*' 2>/dev/null; settings_copies)
     forks=$(tail -n 20 "$st/forks" 2>/dev/null)
     if [ "${2:-}" = --delete ]; then
       failed=0
@@ -1320,7 +1405,7 @@ print(("  из них дописанные части сессий (хвосты
           "Не удалено копий: $failed; конфликт остаётся, копии лежат на месте"
         exit 1
       fi
-      rm -f "$st/conflicts"
+      rm -f "$st/conflicts" "$st/settings-conflicts"
       say "Copies deleted; they leave the storage with the next sync" "Копии удалены; из хранилища они уйдут при следующей синхронизации"
       exit 0
     fi
@@ -1340,6 +1425,8 @@ print(("  из них дописанные части сессий (хвосты
         "Копии файлов, которые менялись на двух Mac между синхронизациями. Под основным именем"
       say "the main name, a copy of the other one is next to it (Claude Code doesn't show it):" \
         "осталась версия большего размера, копия другой — рядом (Claude Code её не показывает):"
+      [ -n "$(settings_copies)" ] && say "(settings: the newer version stayed; at this Mac's first sync — the storage's)" \
+        "(настройки: осталась более новая версия, а при первой синхронизации этого Mac — та, что в хранилище)"
       printf '%s\n' "$files" | while IFS= read -r f; do
         printf '  %s  (%s)\n' "${f/#$HOME/~}" "$(du -h "$f" | cut -f1)"
       done
@@ -1352,6 +1439,7 @@ print(("  из них дописанные части сессий (хвосты
     out=$(rclone lsl ss:trash 2>/dev/null | awk '{ path = $4; for (i = 5; i <= NF; i++) path = path " " $i
         day = path; sub(/\/.*/, "", day); rest = substr(path, length(day) + 2)
         if (sub(/^seg\/projects\//, "", rest)) { sub(/\/[^\/]*$/, "", rest); size[day "\t" rest] += $1; next }
+        if (rest ~ /^settings\//) { size[day "\t" rest] += $1; seen[day "\t" rest] = 1 }
         if (sub(/^projects\//, "", rest)) { size[day "\t" rest] += $1; seen[day "\t" rest] = 1 } }
       END { for (k in seen) printf "%s\t%d\n", k, size[k] }' | sort -r)
     if [ -z "$out" ]; then say "The trash is empty" "Корзина пуста"; exit 0; fi
@@ -1372,7 +1460,10 @@ print(("  из них дописанные части сессий (хвосты
     grep '^[^/]*/projects/' "$st/trash.txt" | grep -F -- "$2" | sort -r \
       | awk '{ p = $0; sub(/^[^\/]*\/projects\//, "", p); if (!(p in seen)) { seen[p] = 1; print } }' \
       > "$st/restore.txt"
-    if [ ! -s "$st/restore.txt" ]; then say "Not in the trash: $2 (list: sessync trash)" "В корзине нет: $2 (список — sessync trash)"; exit 1; fi
+    grep '^[^/]*/settings/' "$st/trash.txt" | grep -F -- "$2" | sort -r \
+      | awk '{ p = $0; sub(/^[^\/]*\/settings\//, "", p); if (!(p in seen)) { seen[p] = 1; print } }' \
+      > "$st/restore-settings.txt"
+    if [ ! -s "$st/restore.txt" ] && [ ! -s "$st/restore-settings.txt" ]; then say "Not in the trash: $2 (list: sessync trash)" "В корзине нет: $2 (список — sessync trash)"; exit 1; fi
     # A forgotten session (sessync forget): its mark leaves the storage first — or the next sync would
     # delete it again — and it is no longer forgotten here
     sids=$(sed 's|^[^/]*/projects/[^/]*/||; s|[./].*||' "$st/restore.txt" | grep -E "$UUID_RE" | sort -u)
@@ -1416,6 +1507,25 @@ print(("  из них дописанные части сессий (хвосты
         say "Could not restore: $loc (sessync log)" "Не удалось вернуть: $loc (sessync log)"
       fi
     done < "$st/restore.txt"
+    ns=0
+    while IFS= read -r m; do
+      rel=${m#*/settings/}
+      rm -f "$st/restore-file"
+      if rclone copyto "ss:trash/$m" "$st/restore-file" 2>>"$logf"; then
+        settings put "$rel" "$st/restore-file" "$cfg" --home "$HOME" --canon "$(canon_home)" 2>>"$logf"; rc=$?
+      else rc=1; fi
+      rm -f "$st/restore-file"
+      case $rc in
+        0) say "Restored: settings/$rel" "Возвращено: settings/$rel"; ns=$((ns + 1)) ;;
+        4) say "Already on this Mac: settings/$rel" "Уже есть на этом Mac: settings/$rel" ;;
+        *) say "Could not restore: settings/$rel (sessync log)" "Не удалось вернуть: settings/$rel (sessync log)" ;;
+      esac
+    done < "$st/restore-settings.txt"
+    if [ "$ns" -gt 0 ]; then
+      if settings_off; then say "Settings are not synced on this Mac: they are back only here." \
+        "На этом Mac настройки не синхронизируются: они вернулись только сюда."
+      else n=$((n + ns)); fi
+    fi
     # Prompts of a forgotten session, kept in the trash by each Mac that had them
     for sid in $sids; do
       d="$st/restore-prompts"
@@ -1438,13 +1548,20 @@ print(("  из них дописанные части сессий (хвосты
     if [ ! -f "$st/deletes-stop" ]; then
       say "Sync was not stopped because of deletions — nothing to confirm" "Синхронизация не останавливалась из-за удалений — подтверждать нечего"; exit 0
     fi
+    # What stopped: the sessions, or the settings (the word is in the mark). The other is synced as usual, its
+    # own limit stays on
+    tree=$(cat "$st/deletes-stop")
     case "${2:-}" in
-      --undo) FORCE_RESYNC=1 RESYNC_KIND=$(t "deleted files brought back from the storage" "удалённое возвращено из хранилища")
+      --undo) if [ "$tree" = settings ]; then SETTINGS_MODE=resync; sync_all; rc=$?; report $rc; exit $rc; fi
+              FORCE_RESYNC=1 RESYNC_KIND=$(t "deleted files brought back from the storage" "удалённое возвращено из хранилища")
               sync_all; rc=$?; report $rc; exit $rc ;;
-      --apply) APPLY_DELETES=1; sync_all; rc=$?; report $rc; exit $rc ;;
+      --apply) if [ "$tree" = settings ]; then SETTINGS_MODE=apply; else APPLY_DELETES=1; fi
+               sync_all; rc=$?; report $rc; exit $rc ;;
     esac
     info=$(sed -n 's/.*too many deletes (>[0-9]*%, \([0-9]*\) of \([0-9]*\)) on \(Path[12]\).*/\1 \2 \3/p' "$logf" | tail -1)
     set -- $info
+    [ "$tree" = settings ] && say "This is about Claude Code's settings; the sessions are synced." \
+      "Речь о настройках Claude Code, сессии синхронизированы."
     if [ "${3:-}" = Path2 ]; then
       say "Sync stopped: more than half of the files are being deleted (${1:-?} of ${2:-?}) — in the storage (deleted on another Mac)." \
         "Синхронизация остановлена: за раз удаляется больше половины файлов (${1:-?} из ${2:-?}) — в хранилище (удалили на другом Mac)."
@@ -1518,6 +1635,27 @@ print(("  из них дописанные части сессий (хвосты
           "Добавить хуки sessync в ~/.claude/settings.json (синхронизация при запуске и закрытии сессии)? [Y/n] ")" v
         case $v in [nNнН]*) ;; *) hooks install ;; esac
       fi
+      say "Settings of Claude Code (CLAUDE.md, settings.json, skills, agents, commands…) between your Macs:" \
+        "Настройки Claude Code (CLAUDE.md, settings.json, skills, agents, commands…) между вашими Mac:"
+      say "  1) don't sync" "  1) не возить"
+      say "  2) sync all (without plugins, settings.local.json and .env)" "  2) возить все (без plugins, settings.local.json и .env)"
+      say "  3) choose the parts" "  3) выбрать части"
+      say "Now — $(settings_line)" "Сейчас — $(settings_line)"
+      settings_git
+      read -rp "$(t "Choice [1-3] (Enter — leave as it is): " "Выбор [1-3] (Enter — оставить как есть): ")" v
+      case $v in
+        "") ;;
+        1) settings_set off && settings_line ;;
+        2) settings_set all && settings_line ;;
+        3) say "Parts: CLAUDE.md settings.json keybindings.json skills agents commands rules hooks output-styles" \
+             "Части: CLAUDE.md settings.json keybindings.json skills agents commands rules hooks output-styles"
+           say "Only if named: plugins, settings.local.json, .env (files with secrets inside the parts)" \
+             "Только если назвать: plugins, settings.local.json, .env (файлы с секретами внутри частей)"
+           read -rp "$(t "Which, separated by spaces: " "Какие, через пробел: ")" v
+           if [ -n "$v" ] && settings_set "$v"; then settings_line
+           else say "Settings: the choice is not changed (sessync settings)" "Настройки: выбор не изменён (sessync settings)"; fi ;;
+        *) say "Settings: the choice is not changed (sessync settings)" "Настройки: выбор не изменён (sessync settings)" ;;
+      esac
       say "First sync: sessync" "Первая синхронизация: sessync"
     else
       echo "$(t "Check failed" "Проверка не прошла"): $(cat "$st/error" 2>/dev/null)"
@@ -1596,6 +1734,68 @@ EOF
     echo
     say "Done, the clipboard is clear. On another Mac: sessync setup — and paste the values from this entry." \
       "Готово, буфер обмена очищен. На другом Mac: sessync setup — и вставляйте значения из этой записи." ;;
+
+  settings)
+    shift
+    case "${1:-}" in
+      -h|--help)
+        if [ "$UI" = ru ]; then cat <<'TXT'
+sessync settings — возить ли настройки Claude Code (~/.claude) между Mac. Выбор — у каждого Mac свой.
+
+  sessync settings              что выбрано, сколько файлов, что не едет
+  sessync settings off          не возить (так по умолчанию)
+  sessync settings all          CLAUDE.md settings.json keybindings.json skills agents commands rules
+                                hooks output-styles
+  sessync settings ЧАСТИ        только названные: sessync settings CLAUDE.md skills
+
+Только если назвать, all их не берёт: plugins (кэши, много места), settings.local.json и .env —
+файлы, похожие на ключи (.env, *.pem, *credentials*.json…), внутри выбранных частей:
+sessync settings all .env
+
+Первый Mac кладёт настройки в хранилище (зашифрованными), остальные при включении берут версию из
+хранилища, а своя, если отличается, остаётся рядом копией .conflict1. Менялось на двух Mac — остаётся
+более новая, другая — копией (sessync conflicts). Удалённое — в корзине (sessync trash). Хуки sessync
+и cleanupPeriodDays у каждого Mac свои.
+TXT
+        else cat <<'TXT'
+sessync settings — whether Claude Code's settings (~/.claude) travel between Macs. Each Mac has its own choice.
+
+  sessync settings              what is chosen, how many files, what is left out
+  sessync settings off          not synced (the default)
+  sessync settings all          CLAUDE.md settings.json keybindings.json skills agents commands rules
+                                hooks output-styles
+  sessync settings PARTS        only the ones named: sessync settings CLAUDE.md skills
+
+Only if named, all leaves them out: plugins (caches, big), settings.local.json, and .env — files that
+look like keys (.env, *.pem, *credentials*.json…) inside the parts chosen: sessync settings all .env
+
+The first Mac puts its settings into the storage (encrypted); a Mac that joins takes the storage's
+version, its own, if different, stays next to it as a .conflict1 copy. Changed on two Macs — the newer
+one stays, the other is a copy (sessync conflicts). Deleted ones are in the trash (sessync trash).
+Hooks of sessync and cleanupPeriodDays stay each Mac's own.
+TXT
+        fi
+        exit 0 ;;
+    esac
+    if [ $# -gt 0 ]; then
+      settings_set "$*" || exit 1
+      if settings_off; then rm -f "$st/engine/settings.json"
+        say "Settings are not synced any more. Nothing is deleted: here and in the storage they stay as they are" \
+          "Настройки больше не синхронизируются. Ничего не удалено: здесь и в хранилище они остаются как есть"
+        exit 0
+      fi
+      settings_git
+    fi
+    settings_line || exit 1
+    settings_off && exit 0
+    settings show "$SETTINGS" "$cfg" | sed 1d | while IFS=$'\t' read -r why path; do
+      case $why in
+        secret) say "  left out, may hold a key: $path (to sync such files, add .env)" "  не едет, похоже на ключ: $path (чтобы возить такие файлы, добавьте .env)" ;;
+        link) say "  left out, a link: $path" "  не едет, ссылка: $path" ;;
+      esac
+    done
+    [ $# -gt 0 ] && say "They go with the next sync: sessync" "Уедут при ближайшей синхронизации: sessync"
+    exit 0 ;;
 
   slim)
     case "${2:-}" in

@@ -53,6 +53,7 @@ they ran, and deletes them after 30 days by default. It has no sync between comp
 | A truncated copy can overwrite the full one | no, it's a conflict | yes | — | yes |
 | A session continued on two Macs | two sessions, like `/branch`; both in `/resume` | `.conflict` copy | merged into one file | conflict copies |
 | Prompt history | merged line by line | last writer wins | optional | conflict copies |
+| Settings, skills, agents | your choice: not synced (default), all, or chosen parts; keys and plugins only if named; `sessync` hooks and home-folder paths stay right on each Mac | part of `~/.claude`, sent with the sessions | optional | whatever is in the folder, keys included |
 | Deletions | 30-day trash, stop on mass deletion, open sessions left alone; `sessync forget` deletes a session everywhere, with its prompts | deleted at once | mirrored with guards | deleted at once |
 | Encryption | contents and file names | contents | none (encrypt the repo yourself) | on the provider's side |
 | Runs | automatically (Claude Code hooks) | by hand: `push` / `pull` | by hand or from cron | automatically |
@@ -146,7 +147,8 @@ base64 or hex, a value after `password=`, `token=`, `secret=`) is shown as `***`
 | `sessync slim` | make old sessions lighter: `on [days]` / `off`, `run [N]`, `--dry-run`; see "Lighter old sessions" |
 | `sessync original <id>` | download a slimmed session's original from the storage |
 | `sessync deletes` | what was deleted when sync stopped on a mass deletion; `--undo` brings it back, `--apply` deletes everywhere |
-| `sessync setup` | storage (`--storage` to change it), keys, password |
+| `sessync settings` | Claude Code's settings: what is synced now; `off`, `all`, or parts (`skills agents CLAUDE.md`) to choose; see "Claude Code's settings" |
+| `sessync setup` | storage (`--storage` to change it), keys, password, the choice for the settings |
 | `sessync export` | save the keys and the password to Passwords |
 | `sessync hooks install` / `remove` | add / remove the Claude Code hooks |
 | `sessync log` | last lines of the log |
@@ -263,6 +265,41 @@ an older one stops on format 4 (that is how it doesn't upload the old file back)
 take the slimmed version with their next sync; lines a Mac appended to that session in the meantime
 are kept on top of it, and a session open there waits until it closes.
 
+## Claude Code's settings
+
+By default sessync leaves your settings alone. `sessync setup` asks what to do with them, and
+`sessync settings` changes the choice later. Each Mac has its own choice.
+
+| | What travels |
+|---|---|
+| `sessync settings off` | nothing (the default) |
+| `sessync settings all` | from `~/.claude`: `CLAUDE.md`, `settings.json`, `keybindings.json`, `skills`, `agents`, `commands`, `rules`, `hooks`, `output-styles` |
+| `sessync settings skills CLAUDE.md` | only the parts you name |
+| `sessync settings all plugins settings.local.json .env` | also what is never sent unless named |
+
+`sessync settings` without arguments shows the choice and lists the files that stay behind.
+
+- **Keys.** `settings.local.json`, `plugins` and files that look like secrets inside the parts (`.env`,
+  `*.pem`, `*credentials*.json` and the like) travel only if you name them (`.env` stands for all such
+  files). Everything is encrypted, but a key written **inside** `settings.json` (its `env`) or in the
+  text of a skill does travel to your other Macs: sessync does not look for keys in the text.
+- **`settings.json`.** The sessync hooks and `cleanupPeriodDays` stay each Mac's own. Paths in your
+  home folder are translated (`/Users/ann/…` ↔ `/Users/bob/…`) in `settings.json` and
+  `settings.local.json`; paths in other files (`CLAUDE.md`, scripts) are not, so write `~` or `$HOME`
+  there. The previous `settings.json` is kept as `settings.json.bak-sessync-…`. A file with a JSON error
+  is neither sent nor replaced.
+- **Changed on two Macs** — the newer version stays under the name, the other one is next to it as
+  `<file>.conflict1`. `sessync conflicts` lists such copies. The first time a Mac joins, the storage's
+  version stays under the name and this Mac's own becomes the copy.
+- **Deleted on one Mac** — deleted on the others too, with a copy in the trash for 30 days
+  (`sessync restore skills/my-skill/SKILL.md`). If a file was deleted here and changed there, the
+  change wins. If more than half of the settings disappear at once, nothing is deleted anywhere until
+  you decide: `sessync deletes`. Turning a part or everything off deletes nothing.
+- **Hooks and scripts run.** What you change on one Mac runs on the others: turn this on only between
+  Macs you trust equally.
+- **`~/.claude` in git?** Choose one of the two; setup warns about it. Symlinks inside the parts are not
+  sent; a part that is itself a link to a folder (dotfiles) is.
+
 ## Trash
 
 A session deleted on any Mac is first copied into `trash/<date>/` in the same storage — without a
@@ -340,8 +377,8 @@ in [SECURITY.md](SECURITY.md).
   but the conversation ends up in two places.
 - A deletion on one Mac reaches the others (and the trash keeps a copy for 30 days; after
   `sessync forget --now` there is no copy).
-- Only sessions and prompt history are synced. Settings, plugins, skills, `/rewind` checkpoints and
-  `memory/` folders are not — keep those in a git repository of your `~/.claude`.
+- Sessions and prompt history are synced, and settings if you [turn that on](#claude-codes-settings).
+  `/rewind` checkpoints and `memory/` folders are not.
 - sessync relies on Claude Code only appending to session files. If that changes, sessync has to
   change too.
 
@@ -355,6 +392,8 @@ in [SECURITY.md](SECURITY.md).
 | `settings.json can't be read` | `~/.claude/settings.json` has an error; `jq . ~/.claude/settings.json` shows where |
 | `did not finish (code …)` | usually the network; sessync retries by itself, details in `sessync log` |
 | `stopped: too many deletions` | `sessync deletes` shows what was deleted and where; by mistake — `--undo`, on purpose — `--apply` |
+| `settings not synced` | the sessions are fine, only the settings are not: `sessync log` names the file |
+| `settings stopped: too many deletions` | more than half of the settings disappeared: `sessync deletes`, then `--undo` or `--apply` |
 | `the storage is in a newer format` | another Mac runs a newer sessync: update this one (3.0 raised the format, so every Mac needs 3.0 or newer) |
 | `sessions ↻ …` in yellow | no sync for a while: check `sessync status`, maybe there's no network |
 
@@ -447,6 +486,9 @@ sessions deleted again.
   folders a name stands for, so any Mac recognizes and moves what was sent before the pair. `~/work-old`
   and `~/work/old` look the same in a folder name; the working folder written in the session tells them
   apart. It also gives the whole path where Claude Code has shortened the name.
+- **Settings** (`lib/settings.py`) are a separate tree in the storage, `settings/`, compared with what
+  this Mac saw last time. The storage format doesn't change: versions without this feature don't see
+  the tree. They sync after the sessions, and an error there doesn't stop the sessions.
 - **Files on this Mac:** state in `~/.local/state/sessync/` (log, status-line marks, engine state,
   sessions waiting to be forgotten), settings in `~/.config/sessync/config`, search index in
   `~/.cache/sessync/find`.

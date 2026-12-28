@@ -1299,6 +1299,199 @@ mkdir "$(stf A lock)"; echo 1 > "$(stf A lock)/pid"
 check "чужую блокировку при выходе не снимает" sh -c "CLAUDE_CONFIG_DIR='$T/A' XDG_CONFIG_HOME='$T/A/config' XDG_STATE_HOME='$T/A/state' bash -c \"source '$here/bin/sessync' version >/dev/null; release_lock\"; test -d '$(stf A lock)'"
 rm -rf "$(stf A lock)"
 
+echo "== Настройки Claude Code: не возить, все, выбранные части"
+mkdir -p "$T/s3/bset"
+cfgset() { mac "$1"; setconf "$1" bset; [ -z "${2:-}" ] || echo "SETTINGS=$2" >> "$T/$1/config/sessync/config"; }
+nst() { at "$1" "rclone lsf -R --files-only ss:settings 2>/dev/null"; }                 # settings in the storage
+nhas() { nst "$1" | grep -qxF -- "$2"; }
+jqs() { jq -e "$2" "$T/$1/settings.json"; }
+fill() {  # fill Mac — settings with secrets, a cache and a link
+  local d="$T/$1"
+  mkdir -p "$d/skills/s/node_modules/x" "$d/skills/s/scripts" "$d/agents" "$d/plugins/cache"
+  echo "правила $1" > "$d/CLAUDE.md"
+  echo "навык" > "$d/skills/s/SKILL.md"; echo "KEY=тайна" > "$d/skills/s/.env"; echo "{}" > "$d/skills/s/google-credentials.json"
+  printf '#!/bin/sh\necho ok\n' > "$d/skills/s/scripts/run.sh"; echo x > "$d/skills/s/node_modules/x/i.js"
+  ln -s /etc/hosts "$d/skills/s/link"
+  echo "агент 1" > "$d/agents/a1.md"; echo "агент 2" > "$d/agents/a2.md"; echo "агент 3" > "$d/agents/a3.md"
+  echo '{"env": {"K": "local"}}' > "$d/settings.local.json"
+  echo '{"installPath": "/x"}' > "$d/plugins/installed_plugins.json"; echo кэш > "$d/plugins/cache/f"
+  echo "не настройка" > "$d/todo.txt"
+}
+cfgset SNA; fill SNA; say SNA -tmp-n n1 "сессия настроек"
+check "по умолчанию: синхронизация проходит" run SNA now
+check "по умолчанию: настройки в хранилище не попали" test -z "$(nst SNA)"
+check "по умолчанию: status говорит, что не возятся" has SNA 'Настройки Claude Code: не синхронизируются' status
+check "неизвестная часть: отказ" not run SNA settings skils
+check "неизвестная часть: названа" has SNA 'нет такой части настроек: skils' settings skils
+check "один .env без частей: отказ" not run SNA settings .env
+check "после отказа выбор прежний" sh -c "! grep -q '^SETTINGS=' '$T/SNA/config/sessync/config'"
+check "settings all записан в config" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNA settings all && grep -qx SETTINGS=all '$T/SNA/config/sessync/config' && grep -qx BUCKET=bset '$T/SNA/config/sessync/config'"
+check "settings называет, что не едет: ключ" has SNA 'похоже на ключ: skills/s/.env' settings
+check "settings называет, что не едет: ссылка" has SNA 'ссылка: skills/s/link' settings
+check "status называет режим" has SNA 'синхронизируются — all' status
+check "все: отправка" run SNA now
+check "все: в хранилище ровно выбранное" test "$(nst SNA | LC_ALL=C sort | tr '\n' ' ')" = "CLAUDE.md agents/a1.md agents/a2.md agents/a3.md skills/s/SKILL.md skills/s/scripts/run.sh "
+check "все: в хранилище нет открытого текста и имён" sh -c "! grep -rqF 'правила SNA' '$T/s3/bset' && ! find '$T/s3/bset' | grep -q CLAUDE"
+check "без изменений ничего не передаётся" has SNA 'отправлено файлов 0, получено 0' now
+check "и во второй раз" has SNA 'отправлено файлов 0, получено 0' now
+cfgset SNB all; run SNB now >/dev/null
+check "все: пришло на второй Mac" sh -c "cmp '$T/SNA/CLAUDE.md' '$T/SNB/CLAUDE.md' && cmp '$T/SNA/skills/s/SKILL.md' '$T/SNB/skills/s/SKILL.md' && test -f '$T/SNB/agents/a3.md'"
+check "новый скрипт исполняемый" test -x "$T/SNB/skills/s/scripts/run.sh"
+check "в новом хранилище формат прежний: 3" sh -c "$(declare -f at); T='$T' here='$here'; at SNA 'rclone cat ssk:keycheck' | grep -qx 'format 3'"
+cfgset SNC "CLAUDE.md,agents"; run SNC now >/dev/null
+check "части: выбранное пришло" test -f "$T/SNC/CLAUDE.md" -a -f "$T/SNC/agents/a1.md"
+check "части: остального нет" test ! -e "$T/SNC/skills"
+check "части: status их называет" has SNC 'синхронизируются — CLAUDE.md,agents' status
+cfgset SNO; run SNO now >/dev/null
+check "не возить: на этот Mac ничего не пришло" test ! -e "$T/SNO/CLAUDE.md" -a ! -e "$T/SNO/agents"
+check "не возить: сессии приходят как раньше" test -f "$T/SNO/projects/-tmp-n/n1.jsonl"
+run SNC settings agents >/dev/null; run SNC now >/dev/null   # one file of several: the >50% stop is not what saves it
+check "снятый с выбора файл нигде не удалён" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test -f '$T/SNC/CLAUDE.md' && nhas SNC CLAUDE.md"
+run SNC settings CLAUDE.md >/dev/null; run SNC now >/dev/null
+check "снятая с выбора часть нигде не удалена" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test -f '$T/SNC/agents/a1.md' && nhas SNC agents/a1.md"
+echo SETTINGS=всё >> "$T/SNC/config/sessync/config"
+check "ошибка в config: синхронизация сообщает" not run SNC now
+check "ошибка в config: фоновая синхронизация оставляет её в статусе" grep -q "настройки не синхронизированы" "$(stf SNC error)"
+check "ошибка в config: status её называет" has SNC 'ошибка в config — нет такой части настроек: всё' status
+check "ошибка в config: сессии всё равно синхронизированы" grep -q "$(date +%F)" "$(stf SNC last)"
+run SNC settings CLAUDE.md >/dev/null
+check "исправленный выбор снимает ошибку" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNC now && test ! -e '$(stf SNC error)'"
+
+echo "== Настройки: явный выбор секретов и plugins"
+run SNA settings all plugins settings.local.json .env >/dev/null
+check "значение в config — короткое" grep -qx 'SETTINGS=all,plugins,settings.local.json,.env' "$T/SNA/config/sessync/config"
+run SNA now >/dev/null
+check "по явному выбору — в хранилище" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; nhas SNA skills/s/.env && nhas SNA skills/s/google-credentials.json && nhas SNA settings.local.json && nhas SNA plugins/cache/f"
+check "node_modules и ссылки не едут никогда" sh -c "$(declare -f at nst); T='$T' here='$here'; ! nst SNA | grep -q -e node_modules -e link"
+run SNB now >/dev/null
+check "Mac без явного выбора их не берёт" test ! -e "$T/SNB/skills/s/.env" -a ! -e "$T/SNB/settings.local.json" -a ! -e "$T/SNB/plugins"
+run SNA settings all >/dev/null; run SNA now >/dev/null
+
+echo "== Настройки: правка едет, конфликт — копией"
+sleep 1; echo "правила v2" > "$T/SNB/CLAUDE.md"
+run SNB now >/dev/null; run SNA now >/dev/null
+check "правка пришла на другой Mac" contains "$T/SNA/CLAUDE.md" "правила v2"
+check "и без копий" sh -c "! ls '$T/SNA'/CLAUDE.md.conflict* 2>/dev/null"
+echo "ранняя правка A" > "$T/SNA/CLAUDE.md"; touch -t 202001010000 "$T/SNA/CLAUDE.md"
+echo "поздняя правка B" > "$T/SNB/CLAUDE.md"
+run SNB now >/dev/null; run SNA now >/dev/null
+check "конфликт: под именем — более новая версия" contains "$T/SNA/CLAUDE.md" "поздняя правка B"
+check "конфликт: другая — рядом копией" contains "$T/SNA/CLAUDE.md.conflict1" "ранняя правка A"
+check "конфликт: виден в status и строке статуса" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNA status | grep -q 'Конфликтов: 1' && ss SNA statusline | grep -q 'конфликт 1'"
+check "конфликт: conflicts называет копию" has SNA 'CLAUDE.md.conflict1' conflicts
+echo "правка B, старее" > "$T/SNB/CLAUDE.md"; run SNB now >/dev/null
+echo "правка A, новее" > "$T/SNA/CLAUDE.md"; touch -t 203001010000 "$T/SNA/CLAUDE.md"
+run SNA now >/dev/null; run SNB now >/dev/null
+check "конфликт: здешняя новее — остаётся и уходит на другой Mac" contains "$T/SNB/CLAUDE.md" "правка A, новее"
+check "конфликт: версия хранилища — копией" contains "$T/SNA/CLAUDE.md.conflict2" "правка B, старее"
+check "копии в хранилище не едут" sh -c "$(declare -f at nst); T='$T' here='$here'; ! nst SNA | grep -q conflict"
+check "conflicts --delete убирает копии настроек" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNA conflicts --delete && ! ls '$T/SNA'/CLAUDE.md.conflict* 2>/dev/null && ss SNA conflicts | grep -q 'Конфликтов нет'"
+cfgset SND all; echo "свои правила D" > "$T/SND/CLAUDE.md"; touch -t 203101010000 "$T/SND/CLAUDE.md"
+run SND now >/dev/null
+check "новый Mac: под именем — версия хранилища, даже если своя новее" contains "$T/SND/CLAUDE.md" "правка A, новее"
+check "новый Mac: своя версия осталась копией" contains "$T/SND/CLAUDE.md.conflict1" "свои правила D"
+run SNB now >/dev/null
+check "новый Mac не переписал настройки других" contains "$T/SNB/CLAUDE.md" "правка A, новее"
+
+echo "== Настройки: удаление, корзина, массовое удаление"
+rm "$T/SNA/agents/a1.md"
+check "удаление одного файла синхронизируется" run SNA now
+check "удалённый файл — в корзине" has SNA 'settings/agents/a1.md' trash
+run SNB now >/dev/null
+check "на другом Mac он тоже удалён" test ! -e "$T/SNB/agents/a1.md"
+check "restore возвращает его" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNB restore agents/a1.md && grep -q 'агент 1' '$T/SNB/agents/a1.md'"
+check "restore: уже есть — не переписывает" has SNB 'Уже есть на этом Mac: settings/agents/a1.md' restore agents/a1.md
+check "restore: нет в корзине — отказ" not run SNB restore agents/нетакого
+run SNB now >/dev/null; run SNA now >/dev/null
+check "вернувшийся файл снова на другом Mac" contains "$T/SNA/agents/a1.md" "агент 1"
+rm "$T/SNA/agents/a2.md"; echo "агент 2, правка B" > "$T/SNB/agents/a2.md"
+run SNB now >/dev/null; run SNA now >/dev/null
+check "удалён здесь, изменён там — остаётся изменённый" contains "$T/SNA/agents/a2.md" "правка B"
+wipe() { rm -r "$T/SNA/agents" "$T/SNA/skills"; }
+wipe; say SNA -tmp-n n2 "сессия рядом с удалением"
+check "пропало больше половины настроек: остановка" not run SNA now
+check "в ошибке — настройки и подсказка" contains "$(stf SNA error)" "настройки остановлены: слишком много удалений — sessync deletes"
+check "в хранилище всё на месте" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; nhas SNA agents/a1.md && nhas SNA skills/s/SKILL.md"
+run SNB now >/dev/null
+check "сессии при этом синхронизируются" test -f "$T/SNB/projects/-tmp-n/n2.jsonl"
+check "deletes: речь о настройках, файлы названы" sh -c "$(declare -f ss); T='$T' here='$here'; out=\$(ss SNA deletes); echo \"\$out\" | grep -q 'Речь о настройках' && echo \"\$out\" | grep -q agents/a1.md"
+check "deletes --undo возвращает настройки" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNA deletes --undo && test -f '$T/SNA/agents/a1.md' && test -f '$T/SNA/skills/s/SKILL.md' && test ! -e '$(stf SNA error)' && test ! -e '$(stf SNA deletes-stop)'"
+wipe; run SNA now >/dev/null
+check "deletes --apply удаляет настройки" sh -c "$(declare -f ss at nst); T='$T' here='$here'; ss SNA deletes --apply; ! nst SNA | grep -q agents"
+check "удалённое --apply — в корзине" has SNA 'settings/agents/a3.md' trash
+check "другой Mac тоже спрашивает" not run SNB now
+check "другой Mac: ничего не удалено" test -f "$T/SNB/agents/a3.md"
+check "другой Mac: deletes называет, где удалили" has SNB 'на другом Mac' deletes
+check "другой Mac: --apply" sh -c "$(declare -f ss); T='$T' here='$here'; ss SNB deletes --apply; ! find '$T/SNB/agents' '$T/SNB/skills' -type f | grep -q ."
+run SNB settings off >/dev/null; rm "$T/SNB/CLAUDE.md"; run SNB now >/dev/null
+check "выключено: удаление здесь хранилища не касается" nhas SNB CLAUDE.md
+echo "своё" > "$T/SNB/CLAUDE.md"; run SNB settings all >/dev/null; run SNB now >/dev/null
+check "включено снова: своя версия не потеряна, хранилище не переписано" sh -c "grep -q 'правка A, новее' '$T/SNB/CLAUDE.md' && grep -q своё '$T/SNB/CLAUDE.md.conflict1'"
+run SNB settings off >/dev/null; rm "$T/SNB/CLAUDE.md"; run SNB now >/dev/null; run SNB settings all >/dev/null; run SNB now >/dev/null
+check "удалённое, пока выключено, после включения вернулось" contains "$T/SNB/CLAUDE.md" "правка A, новее"
+
+echo "== Настройки: settings.json — пути, хуки sessync, срок хранения, ошибки"
+mkdir -p "$T/s3/bpath"
+for m in SPA SPB; do mac $m; setconf $m bpath; echo SETTINGS=all >> "$T/$m/config/sessync/config"; done
+spa() { HOME=/Users/alice ss SPA "$@"; }
+spb() { HOME=/home/bob ss SPB "$@"; }
+own() { printf '{"hooks": [{"type": "command", "command": "[ -x %s ] && %s hook %s || true"}]}' "$1" "$1" "$2"; }
+cat > "$T/SPA/settings.json" <<JSON
+{"model": "opus", "cleanupPeriodDays": 36500, "env": {"P": "/Users/alice/bin:/Users/alicex/bin"},
+ "hooks": {"SessionStart": [$(own /Users/alice/.local/bin/sessync start), {"hooks": [{"type": "command", "command": "/Users/alice/hook.sh"}]}],
+           "SessionEnd": [$(own /Users/alice/.local/bin/sessync end)]}}
+JSON
+cat > "$T/SPB/settings.json" <<JSON
+{"cleanupPeriodDays": 40000, "hooks": {"SessionStart": [$(own /opt/homebrew/bin/sessync start)], "SessionEnd": [$(own /opt/homebrew/bin/sessync end)]}}
+JSON
+spa now >/dev/null
+check "в хранилище — без хуков sessync и срока хранения" sh -c "$(declare -f at); T='$T' here='$here'; at SPA 'rclone cat ss:settings/settings.json' > '$T/spa.json'; ! grep -q -e sessync -e cleanupPeriodDays '$T/spa.json' && grep -q '/Users/alice/hook.sh' '$T/spa.json'"
+spb now >/dev/null
+check "Mac, где были только хуки sessync: настройки пришли без конфликта" sh -c "jq -e '.model == \"opus\"' '$T/SPB/settings.json' && ! ls '$T/SPB'/settings.json.conflict* 2>/dev/null"
+check "пути — под своей домашней папкой, похожее имя не тронуто" jqs SPB '.env.P == "/home/bob/bin:/Users/alicex/bin"'
+check "чужой хук пришёл, его путь переведён" jqs SPB '[.hooks.SessionStart[].hooks[].command] | index("/home/bob/hook.sh") != null'
+check "хуки sessync — свои, по одному, а не другого Mac" jqs SPB '[.hooks[][].hooks[].command | select(test("sessync hook"))] | length == 2 and all(startswith("[ -x /opt/homebrew/bin/sessync ]"))'
+check "срок хранения — свой" jqs SPB '.cleanupPeriodDays == 40000'
+check "прежний settings.json сохранён" sh -c "ls '$T/SPB'/settings.json.bak-sessync-* >/dev/null"
+pahas() { spa now | grep -q 'отправлено файлов 0, получено 0'; }
+check "и ничего не гоняется туда-сюда" sh -c "$(declare -f ss spa spb pahas); T='$T' here='$here'; spb now >/dev/null; pahas"
+jq '.model = "sonnet" | .env.Q = "/home/bob/q"' "$T/SPB/settings.json" > "$T/pb.json"; cat "$T/pb.json" > "$T/SPB/settings.json"
+spb now >/dev/null; spa now >/dev/null
+check "правка пришла обратно с путём первого Mac" jqs SPA '.model == "sonnet" and .env.Q == "/Users/alice/q"'
+check "у первого хуки sessync на месте" jqs SPA '[.hooks[][].hooks[].command | select(test("^\\[ -x /Users/alice/.local/bin/sessync"))] | length == 2'
+cp "$T/SPA/settings.json" "$T/spa.good"; printf '{"model": сломано' > "$T/SPA/settings.json"
+spa now >/dev/null 2>&1
+check "settings.json с ошибкой не тронут" grep -q сломано "$T/SPA/settings.json"
+check "и в хранилище прежний" sh -c "$(declare -f at); T='$T' here='$here'; at SPA 'rclone cat ss:settings/settings.json' | grep -q sonnet"
+rm "$T/SPA/settings.json"; echo "правила" > "$T/SPA/CLAUDE.md"; spa now >/dev/null
+check "потерянный settings.json возвращается, а не удаляется везде" jqs SPA '.model == "sonnet"'
+printf '{"model": сломано' > "$T/SPB/settings.local.json"; echo SETTINGS=all,settings.local.json >> "$T/SPB/config/sessync/config"
+echo "агент" > "$T/SPB/CLAUDE.md.tmp"; mkdir -p "$T/SPB/agents"; mv "$T/SPB/CLAUDE.md.tmp" "$T/SPB/agents/z.md"
+check "ошибка в JSON одного файла не держит остальные" sh -c "$(declare -f ss spb at nst nhas); T='$T' here='$here'; spb now; nhas SPB agents/z.md && ! nhas SPB settings.local.json"
+check "пропущенный файл назван в журнале" contains "$(stf SPB sync.log)" "settings.local.json: ошибка в JSON"
+echo '{"env": {"A": "1"}}' > "$T/SPB/settings.local.json"; spb now >/dev/null
+printf '{"env": сломано' > "$T/SPB/settings.local.json"; spb now >/dev/null
+check "ошибка в уже отправленном файле — не удаление" nhas SPB settings.local.json
+
+mkdir -p "$T/dots/skills/k" "$T/s3/blink"; echo "из dotfiles" > "$T/dots/skills/k/SKILL.md"
+for m in SLA SLB; do mac $m; setconf $m blink; echo SETTINGS=all >> "$T/$m/config/sessync/config"; done
+ln -s "$T/dots/skills" "$T/SLA/skills"; mkdir -p "$T/SLA/agents"; echo 1 > "$T/SLA/agents/x.md"; echo 2 > "$T/SLA/agents/y.md"
+run SLA now >/dev/null; run SLB now >/dev/null
+check "часть-ссылка (dotfiles) едет содержимым" contains "$T/SLB/skills/k/SKILL.md" "из dotfiles"
+echo "правка SLB" > "$T/SLB/skills/k/SKILL.md"; run SLB now >/dev/null; run SLA now >/dev/null
+check "правка пишется в папку по ссылке, ссылка цела" sh -c "test -L '$T/SLA/skills' && grep -q 'правка SLB' '$T/dots/skills/k/SKILL.md'"
+mv "$T/dots" "$T/dots.away"; run SLA now >/dev/null
+check "папка по ссылке пропала (диск не подключён) — не удаление" nhas SLA skills/k/SKILL.md
+mv "$T/dots.away" "$T/dots"
+echo "чужой файл" > "$T/victim"; rm "$T/SLB/agents/x.md"; ln -s "$T/victim" "$T/SLB/agents/x.md"
+echo "новое" > "$T/SLA/agents/x.md"; run SLA now >/dev/null; run SLB now >/dev/null
+check "сквозь ссылку внутри части не пишем" contains "$T/victim" "чужой файл"
+check "и файл в хранилище цел" nhas SLB agents/x.md
+echo "чужие слова" > "$T/evil"
+at SLA "rclone copyto '$T/evil' ss:settings/projects/evil.jsonl && rclone copyto '$T/evil' ss:settings/skills/k/.env" 2>/dev/null
+run SLB now >/dev/null
+check "лишнее в хранилище (не часть настроек, секрет) не принимается" test ! -e "$T/SLB/projects/evil.jsonl" -a ! -e "$T/SLB/skills/k/.env"
+
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }
 hostid_ok() { env -u SESSYNC_HOST bash -c "source '$here/bin/sessync' version >/dev/null; host_id" | grep -Eq -- '-[0-9A-F]{8}$'; }
@@ -1348,7 +1541,9 @@ check "первый Mac: Cloudflare R2, новый пароль, hook'и" tsm M1
   --expect 'Выбор [1-5]:' --send 1 --expect 'ID аккаунта Cloudflare' --send acc123 \
   --expect 'Имя бакета:' --send b-r2 \
   --expect 'S3 Access Key:' --secret AKR2TEST --expect 'S3 Secret Key:' --secret SKR2TEST-secret \
-  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send '' --expect 'Первая синхронизация'
+  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send '' \
+  --expect 'не синхронизируются' --expect 'Выбор [1-3]' --send '' --expect 'Первая синхронизация'
+check "setup, Enter: выбор настроек не записан" sh -c "! grep -q '^SETTINGS=' '$T/M1/config/sessync/config'"
 check "R2: адрес по ID аккаунта" conf M1 'ENDPOINT=https://acc123.r2.cloudflarestorage.com'
 check "R2: провайдер, регион, бакет, язык" sh -c "$(declare -f conf); T='$T'; conf M1 PROVIDER=Cloudflare && conf M1 REGION=auto && conf M1 BUCKET=b-r2 && conf M1 STORAGE=s3 && conf M1 LANGUAGE=ru"
 check "R2: подсказка, где взять ключи" shown M1 'Manage API tokens'
@@ -1369,11 +1564,21 @@ check "второй Mac: причина — пароль не тот" shown M2 '
 check "второй Mac: повторный setup — без выбора хранилища, ключи остаются, пароль заменяется" tsm M2 setup \
   --expect 'S3 Access Key уже есть' --secret '' --expect 'S3 Secret Key уже есть' --secret '' \
   --expect 'Пароль шифрования уже есть' --secret "$(kc M1 passphrase)" --expect 'Готово:' \
-  --expect '[Y/n]' --send n --expect 'Первая синхронизация'
+  --expect '[Y/n]' --send n \
+  --expect 'Выбор [1-3]' --send 2 --expect 'синхронизируются — all' --expect 'Первая синхронизация'
 check "второй Mac: меню хранилища не показывалось" not shown M2 'Выбор [1-5]'
 check "второй Mac: ключи прежние" test "$(kc M2 s3-access-key)" = AKR2TEST
 check "второй Mac: от hook'ов отказались — их нет" not jq -e '.hooks' "$T/M2/settings.json"
 check "второй Mac: сессии первого пришли" sh -c "$(declare -f sm); T='$T' here='$here'; sm M2 now && test -f '$T/M2/projects/-tmp-st/st1.jsonl'"
+check "setup, 2: настройки — все" conf M2 SETTINGS=all
+mkdir -p "$T/M2/.git"
+check "повторный setup: ~/.claude в git — предупреждение, 1 выключает" tsm M2 setup \
+  --expect 'S3 Access Key уже есть' --secret '' --expect 'S3 Secret Key уже есть' --secret '' \
+  --expect 'Пароль шифрования уже есть' --secret '' --expect '[Y/n]' --send n \
+  --expect 'синхронизируются — all' --expect 'уже лежат в git' --expect 'Выбор [1-3]' --send 1 --expect 'не синхронизируются' --expect 'Первая синхронизация'
+check "setup, 1: не возить" conf M2 SETTINGS=off
+check "без git предупреждения нет" not shown M1 'уже лежат в git'
+check "sessync settings тоже предупреждает о git" smhas M2 'уже лежат в git' settings all
 check "setup --storage, неверный выбор: хранилище не изменено" not tsm M1 'setup --storage' \
   --expect 'Выбор [1-5]:' --send 9 --expect 'не изменено'
 check "и настройки прежние" conf M1 BUCKET=b-r2
@@ -1392,8 +1597,10 @@ mkdir -p "$T/s3/b-aws" "$T/M4/projects"
 check "Amazon S3" tsm M4 setup \
   --expect 'Выбор [1-5]:' --send 3 --expect 'Регион AWS' --send eu-central-1 --expect 'Имя бакета:' --send b-aws \
   --expect 'S3 Access Key:' --secret AKAWS --expect 'S3 Secret Key:' --secret SKAWS \
-  --expect 'Enter — создать новый' --secret aws-password-123456 --expect '[Y/n]' --send n --expect 'Первая синхронизация'
+  --expect 'Enter — создать новый' --secret aws-password-123456 --expect '[Y/n]' --send n \
+  --expect 'Выбор [1-3]' --send 3 --expect 'Какие, через пробел' --send 'skills CLAUDE.md' --expect 'синхронизируются — CLAUDE.md,skills' --expect 'Первая синхронизация'
 check "AWS: без адреса, с регионом" sh -c "$(declare -f conf); T='$T'; conf M4 ENDPOINT= && conf M4 REGION=eu-central-1 && conf M4 PROVIDER=AWS"
+check "setup, 3: настройки — выбранные части" conf M4 SETTINGS=CLAUDE.md,skills
 check "AWS: подсказка про IAM" shown M4 IAM
 check "AWS: status называет регион" smhas M4 'b-aws (AWS eu-central-1)' status
 
@@ -1403,9 +1610,11 @@ check "другое S3-хранилище, регион пустой" tsm M5 set
   --expect 'Выбор [1-5]:' --send 4 --expect 'Адрес (endpoint' --send https://s3.example.net \
   --expect 'Регион (Enter' --send '' --expect 'Имя бакета:' --send b-other \
   --expect 'S3 Access Key:' --secret AKO --expect 'S3 Secret Key:' --secret SKO \
-  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send n --expect 'Первая синхронизация'
+  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send n \
+  --expect 'Выбор [1-3]' --send 9 --expect 'выбор не изменён' --expect 'Первая синхронизация'
 check "другое S3: адрес и пустой регион" sh -c "$(declare -f conf); T='$T'; conf M5 ENDPOINT=https://s3.example.net && conf M5 REGION= && conf M5 PROVIDER=Other"
 check "другое S3: подсказка про ключ только к бакету" shown M5 'не ключ всего аккаунта'
+check "setup, неверный выбор: настройки не изменены" sh -c "! grep -q '^SETTINGS=' '$T/M5/config/sessync/config'"
 check "прочие строки настроек остались" sh -c "$(declare -f conf); T='$T'; conf M5 TRASH_DAYS=7 && conf M5 INTERVAL=300"
 
 mkdir -p "$T/M6/projects"
@@ -1413,7 +1622,8 @@ check "rclone: без двоеточия — отказ" not tsm M6 setup \
   --expect 'Выбор [1-5]:' --send 5 --expect 'Хранилище и папка' --send gdrive --expect 'не изменено'
 check "rclone: хранилище с папкой" tsm M6 setup \
   --expect 'Выбор [1-5]:' --send 5 --expect 'Хранилище и папка' --send ":local:$T/rc-setup/sessync" \
-  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send n --expect 'Первая синхронизация'
+  --expect 'Enter — создать новый' --secret '' --expect '[Y/n]' --send n \
+  --expect 'Выбор [1-3]' --send 3 --expect 'Какие, через пробел' --send 'skils' --expect 'нет такой части настроек: skils' --expect 'выбор не изменён' --expect 'Первая синхронизация'
 check "rclone: настройки" sh -c "$(declare -f conf); T='$T'; conf M6 STORAGE=rclone && conf M6 'REMOTE=:local:$T/rc-setup/sessync' && conf M6 BUCKET="
 check "rclone: ключи S3 не спрашивались" not shown M6 'S3 Access Key'
 check "rclone: папка создана, контрольный файл записан" test -d "$T/rc-setup/sessync/v1-check"

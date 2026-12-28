@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Claude Code's settings can travel too, if you choose so: `sessync settings off`, `all`, or parts (`sessync settings
+  skills CLAUDE.md`); `sessync setup` asks, the config keeps the choice (`SETTINGS=`), `sessync status` shows it.
+  **The default is off: an existing installation doesn't change.** `plugins`, `settings.local.json` and files with
+  secrets (`.env`…) travel only if named. In `settings.json` the sessync hooks and `cleanupPeriodDays` stay each Mac's
+  own, home-folder paths are translated. A file changed on two Macs leaves a copy (`<file>.conflict1`), a deleted one
+  goes to the trash, more than half gone at once stops with `sessync deletes`. Setup warns if `~/.claude` is in git.
+  The storage format is the same: the settings are a separate tree that older versions don't see.
+- For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are
+  synced then, `last` is fresh); `conflicts` and the numbers in `last` include settings files when they are synced.
 - One project in different folders on different Macs: `~/work = WORK` in the config of one Mac and
   `~/Projects = WORK` on the other, and a session from `~/work/site` opens from `~/Projects/site`; the
   prompt history is translated the same way. The longest folder wins. What is already in the storage
