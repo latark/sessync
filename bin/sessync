@@ -185,6 +185,56 @@ load_env() {
     RCLONE_CONFIG_SSK_PASSWORD="$ob" RCLONE_CONFIG_SSK_FILENAME_ENCRYPTION=off
 }
 
+# The state in $st/engine says what was last the same here and in the storage, so it holds for one storage only.
+# Read against another one, everything that is not there yet would count as deleted on another Mac. Which
+# storage it is about is in $st/engine/storage: a hash of the address and of a name encrypted with the
+# password (so the password itself is not in it). The keys, the region and the provider's name don't count.
+storage_id() {
+  local n h
+  n=$(rclone cryptdecode --reverse ss: sessync 2>>"$logf") || return 1
+  n=${n##*$'\t'}
+  [ -n "$n" ] || return 1
+  if [ "$STORAGE" = rclone ]; then n="rclone ${REMOTE%/} $n"; else n="s3 ${ENDPOINT%/} $BUCKET $n"; fi
+  h=$(printf '%s\n' "$n" | shasum -a 256) || return 1
+  printf '%s\n' "${h%% *}"
+}
+storage_known() {  # $1 — the storage the state is about; "-" — none: the next sync starts a new state
+  mkdir -p "$st/engine" && printf '%s\n' "$1" > "$st/engine/storage.tmp" && mv -f "$st/engine/storage.tmp" "$st/engine/storage"
+}
+# Before setup changes anything: a state left by a version that didn't write down its storage is about the
+# storage set up now. Can't tell which — then the next sync joins, it deletes nothing
+storage_note() {
+  local id
+  [ -d "$st/engine" ] && [ ! -f "$st/engine/storage" ] || return 0
+  id=$(load_env && storage_id) || id=-
+  storage_known "$id"
+}
+# Another storage since the last sync: without a state the sync joins both sides and deletes nothing, and
+# writes down only what is the same here and there, so it can be interrupted. Deletions that were still to
+# finish in the old storage (pending) go with the state. The new storage must know the forgotten sessions
+# first, or another Mac would bring them back. The new address is written last: stopped halfway, this runs again
+storage_check() {
+  local id sid d="$st/engine/work-forgotten"
+  id=$(storage_id) || return 1
+  if [ -f "$st/engine/storage" ] && [ "$(cat "$st/engine/storage")" != "$id" ]; then
+    if [ -s "$st/forgotten-all" ]; then
+      rm -rf "$d"; mkdir -p "$d" || return 1
+      while IFS= read -r sid; do
+        [[ $sid =~ $UUID_RE ]] && { : > "$d/$sid" || return 1; }
+      done < "$st/forgotten-all"
+      rclone copy "$d" ss:forgotten --ignore-existing 2>>"$logf" || return 1
+      rm -rf "$d"
+    fi
+    # The prompts of all Macs are in history.jsonl; history/ is a copy of the old storage's files, and what
+    # is in it counts as sent
+    rm -f "$st/engine/projects.json" "$st/engine/history.json" "$st/engine/settings.json" "$st/history/"*.jsonl || return 1
+    log "$(t "another storage: this sync joins it with this Mac and deletes nothing" \
+      "другое хранилище: эта синхронизация объединяет его с этим Mac и ничего не удаляет")"
+  elif [ -f "$st/engine/storage" ]; then return 0
+  fi
+  storage_known "$id"
+}
+
 # Claude Code names a project folder after its path: every non-alphanumeric character becomes "-"
 enc() { printf '%s' "${1%/}" | sed 's/[^A-Za-z0-9]/-/g'; }
 
@@ -239,6 +289,11 @@ check_key() {
       set_error "$(t "the storage has data but no check file — check it by hand" \
         "в хранилище есть данные без контрольного файла — проверьте вручную")"
       return 1
+    fi
+    # The storage of the last sync, emptied since: the state is no longer about it. Before the check file: with it the
+    # storage no longer looks empty
+    if [ -d "$st/engine" ] && { [ ! -f "$st/engine/storage" ] || [ "$(cat "$st/engine/storage")" = "$(storage_id)" ]; }; then
+      storage_known - || return 1
     fi
     h=${HOME%/} f=$FORMAT
     mapped && f=$FORMAT_MAP
@@ -753,6 +808,10 @@ sync_locked() {
   # Storages have no folders, so this does nothing there; the local "storage" of the tests needs them
   local d
   for d in projects history seg/projects seg/history trash forgotten slim originals; do rclone mkdir "ss:$d" 2>/dev/null; done
+  if ! storage_check; then
+    set_error "$(t "could not switch to another storage, will retry — sessync log" "не удалось перейти на другое хранилище, повторю позже — sessync log")"
+    return 1
+  fi
   HOST=$(host_id)
 
   # Keep the log small: the last ~5 MB
@@ -1592,6 +1651,7 @@ print(("  из них дописанные части сессий (хвосты
     if [ ! -t 0 ]; then say "Run it in your own terminal: it asks for input that must not reach a chat" \
       "Запустите в своём терминале: нужен ввод, который не должен попасть в чат"; exit 1; fi
     command -v rclone >/dev/null || { say "Install first: ./install.sh or brew install rclone" "Сначала установите: ./install.sh (или brew install rclone)"; exit 1; }
+    storage_note
     if [ -z "$BUCKET$REMOTE" ] || [ "${2:-}" = --storage ]; then
       setup_storage || { say "Storage not changed" "Хранилище не изменено"; exit 1; }
     fi

@@ -9,6 +9,13 @@
   own, home-folder paths are translated. A file changed on two Macs leaves a copy (`<file>.conflict1`), a deleted one
   goes to the trash, more than half gone at once stops with `sessync deletes`. Setup warns if `~/.claude` is in git.
   The storage format is the same: the settings are a separate tree that older versions don't see.
+- Another storage (`sessync setup --storage`, or a new encryption password for one that was set up again) no longer
+  loses what is not in it yet. Before, a session or a setting that only this Mac had counted as deleted on another Mac
+  and was removed here, without a copy in the trash. Now the first sync with it joins both sides: sessions, prompt
+  history and settings, nothing is deleted here or there, also if it is interrupted. Sessions forgotten with
+  `sessync forget` stay forgotten. The same address with other keys changes nothing. An emptied storage is filled again.
+- Settings: when `settings.json` is a link to a file with another name, its previous version is kept too; only the last
+  10 such copies (`.bak-sessync-…`) stay. A `secrets` folder, `*.token`, `id_dsa` and `id_ecdsa` count as secrets.
 - For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are
   synced then, `last` is fresh); `conflicts` and the numbers in `last` include settings files when they are synced.
 - One project in different folders on different Macs: `~/work = WORK` in the config of one Mac and

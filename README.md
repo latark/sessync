@@ -114,6 +114,9 @@ clears the clipboard at the end. The Passwords entry reaches your other devices 
    storage.
 3. `sessync` — downloads all sessions.
 
+To move to another storage, run `sessync setup --storage` on each Mac, in any order. The first sync with
+it joins both sides and deletes nothing.
+
 ## Usage
 
 Usually there is nothing to do: it all happens by itself. To switch Macs, run `sessync` on the first
@@ -280,13 +283,13 @@ By default sessync leaves your settings alone. `sessync setup` asks what to do w
 `sessync settings` without arguments shows the choice and lists the files that stay behind.
 
 - **Keys.** `settings.local.json`, `plugins` and files that look like secrets inside the parts (`.env`,
-  `*.pem`, `*credentials*.json` and the like) travel only if you name them (`.env` stands for all such
+  `*.pem`, `*.token`, a `secrets` folder, `*credentials*.json` and the like) travel only if you name them (`.env` stands for all such
   files). Everything is encrypted, but a key written **inside** `settings.json` (its `env`) or in the
   text of a skill does travel to your other Macs: sessync does not look for keys in the text.
 - **`settings.json`.** The sessync hooks and `cleanupPeriodDays` stay each Mac's own. Paths in your
   home folder are translated (`/Users/ann/…` ↔ `/Users/bob/…`) in `settings.json` and
   `settings.local.json`; paths in other files (`CLAUDE.md`, scripts) are not, so write `~` or `$HOME`
-  there. The previous `settings.json` is kept as `settings.json.bak-sessync-…`. A file with a JSON error
+  there. The previous `settings.json` is kept as `settings.json.bak-sessync-…` (the last 10). A file with a JSON error
   is neither sent nor replaced.
 - **Changed on two Macs** — the newer version stays under the name, the other one is next to it as
   `<file>.conflict1`. `sessync conflicts` lists such copies. The first time a Mac joins, the storage's
@@ -391,6 +394,7 @@ in [SECURITY.md](SECURITY.md).
 | `the encryption password is not the one used on your other Macs` | run `sessync setup` and enter the password from Passwords |
 | `settings.json can't be read` | `~/.claude/settings.json` has an error; `jq . ~/.claude/settings.json` shows where |
 | `did not finish (code …)` | usually the network; sessync retries by itself, details in `sessync log` |
+| `could not switch to another storage` | the new storage can't be written to: check the keys; sessync retries by itself and deletes nothing |
 | `stopped: too many deletions` | `sessync deletes` shows what was deleted and where; by mistake — `--undo`, on purpose — `--apply` |
 | `settings not synced` | the sessions are fine, only the settings are not: `sessync log` names the file |
 | `settings stopped: too many deletions` | more than half of the settings disappeared: `sessync deletes`, then `--undo` or `--apply` |

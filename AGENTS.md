@@ -60,6 +60,12 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    Under a new base, off-chain tails go too: the file only grows (shorter is always a conflict), so
    a tail starting inside the base can never attach again, and its data is with the Mac that sent
    it. Own off-chain tails are garbage only after the file was settled in this run.
+   **The engine state is about one storage.** `$st/engine/storage` holds a hash of its address and of a
+   name encrypted with the password; `storage_check` compares it in every sync before the engine runs.
+   Another storage — the marks of forgotten sessions are copied there, the three state files and the
+   copy of `history/` go, and the new address is written last: without a state the engine, the history
+   and the settings only join. Never read the old state against another storage: what is missing
+   there would be deleted here. Keys, region and provider are not part of it.
    **Settings** (`lib/settings.py`) follow the same rules: off unless chosen, `check_key` first, a copy in
    the trash before a deletion in the storage, their own 50% guard (`deletes-stop` holds `settings`),
    a conflict keeps both versions, a deletion loses to a change, turning a part off deletes nothing.
