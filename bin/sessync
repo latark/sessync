@@ -213,15 +213,14 @@ last_start() {
 # Nothing on this Mac that says where the storage is has changed since then: the files given, and rclone's config
 # for a storage named there. By the time of the inode: a file copied or moved into place may have an old date
 places_same() {
-  local since f c
+  local since f
   since=$(last_start) || return 1
   if [ "$STORAGE" = rclone ]; then
     f=$(rclone config file 2>>"$logf" | tail -1)
     [ -e "$f" ] && set -- "$@" "$f"
   fi
-  for f in "$@"; do
-    c=$(stat -L -f %c "$f") && [ "$c" -lt "$since" ] || return 1
-  done
+  "$PY" -I -c 'import os, sys
+sys.exit(any(os.stat(f).st_ctime >= int(sys.argv[1]) for f in sys.argv[2:]))' "$since" "$@" 2>/dev/null
 }
 # A state without the storage's id (an older version wrote it): is this still the storage of the last sync? The
 # places above, and the check file: a storage filled again has a new one. Any doubt — no: joining deletes nothing.
@@ -229,8 +228,9 @@ places_same() {
 storage_same() {
   local k
   if [ -f "$st/engine/storage" ]; then places_same; else places_same "$conf"; fi || return 1
-  k=$(TZ=UTC rclone lsf --format t ssk:keycheck 2>>"$logf") && k=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$k" +%s 2>/dev/null) || return 1
-  [ "$k" -lt "$(last_start)" ]
+  k=$(TZ=UTC rclone lsf --format t ssk:keycheck 2>>"$logf") || return 1
+  "$PY" -I -c 'import calendar, sys, time
+sys.exit(calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S")) >= int(sys.argv[2]))' "$k" "$(last_start)" 2>/dev/null
 }
 # Before setup changes anything: a state left by a version that didn't write down its storage is about the
 # storage set up now, unless that was changed after its last sync. Can't tell — then the next sync joins, it
@@ -263,8 +263,10 @@ storage_check() {
     if [ -s "$st/forgotten-all" ]; then
       rm -rf "$d"; mkdir -p "$d" || return 1
       while IFS= read -r sid; do
-        [[ $sid =~ $UUID_RE ]] && { : > "$d/$sid" || return 1; }
+        [[ ${sid%.now} =~ $UUID_RE ]] && { : > "$d/$sid" || return 1; }
       done < "$st/forgotten-all"
+      # "for good" (<id>.now) first: with the mark alone another Mac would keep a copy in the trash
+      rclone copy "$d" ss:forgotten --ignore-existing --include '*.now' 2>>"$logf" || return 1
       rclone copy "$d" ss:forgotten --ignore-existing 2>>"$logf" || return 1
       rm -rf "$d"
     fi
@@ -719,7 +721,7 @@ clean_originals() {
 # folder, its prompts, its text in the search index — goes in forget_local; its prompts go to the
 # trash too (trash/<date>/history/<id>/<Mac>.jsonl), so sessync restore brings back the conversation
 # and its prompts until the trash is cleaned (TRASH_DAYS). "now": nothing goes to the trash, and its
-# copies there are deleted
+# copies there are deleted; forgotten/<id>.now tells the other Macs so
 CLAUDE_TMP=${SESSYNC_CLAUDE_TMP:-/tmp/claude-$(id -u)}   # Claude Code's temporary folders
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
@@ -1406,8 +1408,9 @@ case "${1:-now}" in
       fi
       exit 0
     fi
-    # The mark is written before anything is deleted, so a sync that sees the files gone sees it too
-    if take_lock; then
+    # The mark is written before anything is deleted, so a sync that sees the files gone sees it too. Not in the
+    # state — it may be nowhere but here: it waits for the sync that copies it to the trash
+    if { [ -n "$now" ] || grep -qF "$sid" "$st/engine/projects.json" 2>/dev/null; } && take_lock; then
       trap release_lock EXIT
       forget_local "$sid" "" "$keep" >/dev/null
       say "Deleted on this Mac; from the storage it goes with the next sync." "Удалена на этом Mac; из хранилища удалю при следующей синхронизации."
@@ -1579,14 +1582,14 @@ print(("  из них дописанные части сессий (хвосты
     sids=$(sed 's|^[^/]*/projects/[^/]*/||; s|[./].*||' "$st/restore.txt" | grep -E "$UUID_RE" | sort -u)
     tombs=$(rclone lsf ss:forgotten 2>/dev/null)
     for sid in $sids; do
-      printf '%s\n' "$tombs" | grep -qx "$sid" || continue
-      if ! rclone deletefile "ss:forgotten/$sid" 2>>"$logf"; then
+      printf '%s\n' "$tombs" | grep -qxF -e "$sid" -e "$sid.now" || continue
+      if ! rclone delete ss:forgotten --include "/$sid" --include "/$sid.now" 2>>"$logf"; then
         say "Could not take its mark out of the storage — try again (sessync log)" "Не удалось убрать её метку из хранилища — повторите (sessync log)"
         exit 1
       fi
       rm -f "$st/forget/$sid"
       for f in forgotten forgotten-all; do
-        [ -f "$st/$f" ] && { grep -vx "$sid" "$st/$f" > "$st/$f.tmp"; mv -f "$st/$f.tmp" "$st/$f"; }
+        [ -f "$st/$f" ] && { grep -vxF -e "$sid" -e "$sid.now" "$st/$f" > "$st/$f.tmp"; mv -f "$st/$f.tmp" "$st/$f"; }
       done
     done
     n=0

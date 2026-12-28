@@ -128,7 +128,9 @@ Before the move, run `sessync` on every Mac, one after another. What the old sto
 
 A session brought back with `sessync restore` on one Mac may be forgotten again if another Mac has not synced since:
 it moves with its old list of forgotten sessions, and sessync can't tell a session that was brought back from one that
-some Mac has not deleted yet. It then goes to the trash of the new storage: `sessync restore` brings it back.
+some Mac has not deleted yet. It then goes to the trash of the new storage, whichever Mac moves first: a session that
+is neither in the storage nor in its trash is copied there before it is deleted, and if that fails, it stays. `sessync
+restore` brings it back with its prompts. If the trash already has a copy of it, from another Mac, that one is kept.
 
 ## Usage
 

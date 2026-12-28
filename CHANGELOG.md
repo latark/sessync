@@ -19,6 +19,11 @@
   update, the first sync joins both sides and deletes nothing. The first updated Mac makes the id; the others keep
   their state. The storage format is the same, older versions don't see the id. The README says what stays in the old
   storage: the trash, the originals of slimmed sessions, unfinished deletions.
+- `sessync forget`: a session that is only on this Mac, not in the storage nor in its trash (never synced, or brought
+  back with `sessync restore` before a move to another storage), is copied to the trash before it is deleted here; if
+  that fails, it stays until the next sync. Before, it was gone for good. `forget --now` still leaves no copy, on any
+  Mac and after a move: a second mark (`forgotten/<id>.now`) says so. Older versions don't see that mark, and a session
+  they forgot with `--now` has none: another Mac that still has it may put a copy in the trash.
 - Settings: when `settings.json` is a link to a file with another name, its previous version is kept too; only the last
   10 such copies (`.bak-sessync-…`) stay. A `secrets` folder, `*.token`, `id_dsa` and `id_ecdsa` count as secrets.
 - For your own status lines: `error` can now hold two more messages, about the settings only (the sessions are

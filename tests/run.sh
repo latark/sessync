@@ -1719,6 +1719,65 @@ at XA "rclone deletefile ss:projects/-tmp-r/onlyx.jsonl"
 run XC now >/dev/null; check "и при состоянии версии без id" rhas XC onlyx x1 x4
 : > "$RCLONE_CONFIG"
 
+echo "== Смена хранилища: возвращённая и снова забытая сессия — в корзине, забытая насовсем — нигде"
+psid() { echo "12121212-1111-4111-8111-11111111111$1"; }
+pf() { echo "$T/$1/projects/-tmp-r/$(psid "$2")"; }   # путь сессии без .jsonl
+ptr() { at PA "rclone lsf -R --files-only ss:trash" | grep -c "/projects/-tmp-r/$(psid "$1")$2"; }   # файлов в корзине
+pmark() { at PA "rclone lsf ss:forgotten" | grep -qxF "$(psid "$1")$2"; }
+pgo() { mkdir -p "$T/s3/$1"; goto PA "$1"; goto PB "$1"; }
+pdir() { echo "$T/s3/$1/v1/$(at PA 'rclone cryptdecode --reverse ss: trash' | awk '{print $NF}')"; }
+swset PA PB; pgo pt1
+for i in 1 2 3 4 5 6 7 8; do say PA -tmp-r k$i "общая $i"; done
+say PA -tmp-r "$(psid 1)" "возвращённая"; say PA "-tmp-r/$(psid 1)/subagents" agent-1 "субагент"
+ln -s /tmp/r/цель "$(pf PA 1)/ссылка"
+printf '{"display":"вопрос возвращённой","pastedContents":{},"timestamp":%s000,"project":"/tmp/r","sessionId":"%s"}\n' "$(date +%s)" "$(psid 1)" > "$T/PA/history.jsonl"
+run PA now >/dev/null; run PB now >/dev/null
+SESSYNC_TEST_TODAY=$(date -v-1d +%F 2>/dev/null || date -d yesterday +%F) ss PA forget "$(psid 1)" -y >/dev/null; run PB now >/dev/null
+check "обычная: второй Mac вторую копию в корзину не кладёт" test ! -e "$(pf PB 1).jsonl" -a "$(ptr 1 .jsonl)" = 1 -a "$(ptr 1 /subagents/)" = 1
+run PA restore "$(psid 1)" >/dev/null; run PA now >/dev/null
+check "возвращена на PA со ссылкой и субагентом" test -f "$(pf PA 1).jsonl" -a -L "$(pf PA 1)/ссылка" -a -f "$(pf PA 1)/subagents/agent-1.jsonl"
+# PB этого не видел и переходит первым — со своим прежним списком забытых
+pgo pt2; run PB now >/dev/null
+tr=$(pdir pt2); chmod u-w "$tr"
+check "в корзину не положить: ошибка" not run PA now
+check "и сессия на месте" contains "$(pf PA 1).jsonl" "возвращённая"
+chmod u+w "$tr"; chmod u-r "$tr"
+check "корзину не прочитать: ошибка" not run PA now
+check "и сессия на месте, со ссылкой" test -f "$(pf PA 1).jsonl" -a -L "$(pf PA 1)/ссылка"
+chmod u+r "$tr"; check "повтор проходит" run PA now
+check "забыта и здесь" test ! -e "$(pf PA 1).jsonl" -a ! -e "$(pf PA 1)"
+check "PB перешёл раньше PA: копия в корзине нового хранилища, одна" test "$(ptr 1 .jsonl)" = 1 -a "$(ptr 1 /)" = 2
+run PB now >/dev/null; run PA now >/dev/null
+check "дальше копий не прибавляется" test "$(ptr 1 '[./]')" = 3
+check "restore возвращает её и её промпт" has PA 'Её промпты вернулись в историю: 1' restore "$(psid 1)"
+check "целиком" sh -c "grep -q возвращённая '$(pf PA 1).jsonl' && grep -q субагент '$(pf PA 1)/subagents/agent-1.jsonl' && test \"\$(readlink '$(pf PA 1)/ссылка')\" = /tmp/r/цель"
+# Ни разу не отправленная, а корзина недоступна: остаётся здесь до следующей сверки
+say PA -tmp-r "$(psid 2)" "не отправлялась"; tr=$(pdir pt2); chmod -R u-w "$tr"
+check "forget не отправленной, в корзину не положить: удалит позже" has PA 'при следующей синхронизации' forget "$(psid 2)" -y
+check "файл на месте" test -f "$(pf PA 2).jsonl"
+chmod -R u+w "$tr"; run PA now >/dev/null
+check "повтор: удалена, копия в корзине" test ! -e "$(pf PA 2).jsonl" -a "$(ptr 2 .jsonl)" = 1
+# --now: метка <id>.now едет в новое хранилище, другой Mac копии не оставляет
+for i in 3 4 5 6 7; do say PA -tmp-r "$(psid $i)" "насовсем $i"; done
+run PA now >/dev/null; run PB now >/dev/null
+ss PA forget "$(psid 3)" --now -y >/dev/null
+ss PA forget "$(psid 4)" -y >/dev/null; ss PA forget "$(psid 4)" --now -y >/dev/null
+check "--now: в хранилище метка и пометка «насовсем», и у забытой раньше" sh -c "$(declare -f at psid pmark); T='$T' here='$here'; for i in 3 4; do pmark \$i '' && pmark \$i .now || exit 1; done"
+cp "$(pf PB 5).jsonl" "$T/p5"; ss PA forget "$(psid 5)" --now -y >/dev/null; run PB now >/dev/null
+check "--now, прежнее хранилище: у PB удалена, в корзине пусто" test ! -e "$(pf PB 5).jsonl" -a "$(ptr 5 '')" = 0
+for i in 3 4 5; do cp "$T/p5" "$(pf PB $i).jsonl"; done   # PB их ещё не удалил
+pgo pt3; run PA now >/dev/null; run PB now >/dev/null
+check "--now, новое хранилище: у PB удалены" test ! -e "$(pf PB 3).jsonl" -a ! -e "$(pf PB 4).jsonl" -a ! -e "$(pf PB 5).jsonl"
+check "--now, новое хранилище: копий в корзине нет" test "$(ptr 3 '')$(ptr 4 '')$(ptr 5 '')" = 000
+# Первый Mac прервался сразу после метки: файлы в хранилище доудаляет другой, тоже мимо корзины
+at PA "for x in $(psid 6) $(psid 6).now; do printf x | rclone rcat ss:forgotten/\$x; done"; run PB now >/dev/null
+check "--now, прерванное: доделал другой Mac, корзина пуста" sh -c "$(declare -f at psid ptr); T='$T' here='$here'; ! at PA 'rclone lsf -R ss:projects' | grep -q $(psid 6) && test \$(ptr 6 '') = 0"
+# Пометка «насовсем» без метки (её не убрал restore прежней версии) к обычному forget не относится
+at PA "printf x | rclone rcat ss:forgotten/$(psid 7).now"; ss PA forget "$(psid 7)" -y >/dev/null
+check "обычный forget: в корзине, чужой пометки «насовсем» нет" sh -c "$(declare -f at psid ptr pmark); T='$T' here='$here'; test \$(ptr 7 .jsonl) = 1 && pmark 7 '' && ! pmark 7 .now"
+at PA "printf x | rclone rcat ss:forgotten/$(psid 7).now"; run PA restore "$(psid 7)" >/dev/null
+check "restore убирает обе" sh -c "$(declare -f at psid pmark); T='$T' here='$here'; ! pmark 7 '' && ! pmark 7 .now"
+
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }
 hostid_ok() { env -u SESSYNC_HOST bash -c "source '$here/bin/sessync' version >/dev/null; host_id" | grep -Eq -- '-[0-9A-F]{8}$'; }
