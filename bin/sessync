@@ -736,6 +736,22 @@ forget_local() {
   printf '%s\n' "$out"
 }
 
+# Sync is off or failed: may the files of session $1 (closed) go from this Mac now? Only if the storage has
+# them whole, lines written after the last sync too. Can't be asked, not sure — no: they wait for the sync
+# that copies them to the trash first. Writes nothing to the storage
+forget_sent() {
+  local map=()
+  [ -f "$st/engine/projects.json" ] && load_env || return 1
+  if [ -f "$st/map.json" ]; then
+    map=(--folders ss:folders --config "$conf" --canon "$(canon_home)" --map-out "$st/map.json")
+  elif [ "$(enc "$(canon_home)")" != "$(enc "$HOME")" ]; then
+    map=("--map=$(enc "$(canon_home)"):$(enc "$HOME")")
+  fi
+  engine sync projects "$cfg/projects" ss:projects ss:seg/projects "$st/engine/projects.json" \
+    --host "$(host_id)" --work "$st/engine/work-sent" --skip-memory --sent "$1" \
+    ${map[@]+"${map[@]}"} --log "$logf" >/dev/null 2>>"$logf"
+}
+
 # After the engine: forgotten sessions closed here (id, kind). Asked for here (mark, now): every time,
 # then its mark goes; a mark — its prompts go to the trash first. Forgotten on another Mac (tomb):
 # once. A session whose mark left the storage (sessync restore) is no longer counted as forgotten
@@ -1302,7 +1318,10 @@ case "${1:-now}" in
     take_lock wait || exit 1
     trap release_lock EXIT
     mkdir -p "$st/forgot-prompts"
-    forget_local "$sid" "" "$st/forgot-prompts/$sid.jsonl" >/dev/null ;;
+    keep="$st/forgot-prompts/$sid.jsonl"
+    if grep -qw now "$st/forget/$sid"; then keep=""
+    elif ! forget_sent "$sid"; then exit 0; fi   # something is only here: the next sync, with a copy in the trash
+    forget_local "$sid" "" "$keep" >/dev/null ;;
 
   forget)  # a session: here, in the storage, on the other Macs, its prompts; in the trash until it is cleaned
     shift; yes="" cancel="" now="" ident=""
@@ -1392,6 +1411,11 @@ case "${1:-now}" in
     if [ -f "$st/off" ]; then
       take_lock wait || { say "A sync is running — try again in a couple of minutes" "Идёт синхронизация — повторите через пару минут"; exit 1; }
       trap release_lock EXIT
+      if [ -z "$now" ] && ! forget_sent "$sid"; then
+        say "Sync is off, and the storage may not have all of this session: it stays here until the next sync, which copies it to the trash first (sessync on)." \
+          "Синхронизация выключена, а в хранилище сессия, возможно, не целиком: она остаётся здесь до следующей синхронизации — та сначала положит копию в корзину (sessync on)."
+        exit 0
+      fi
       forget_local "$sid" "" "$keep" >/dev/null
       say "Deleted on this Mac. Sync is off: from the storage and your other Macs it goes with the next sync (sessync on)." \
         "Удалена на этом Mac. Синхронизация выключена: из хранилища и с других Mac удалю при следующей синхронизации (sessync on)."
@@ -1408,10 +1432,9 @@ case "${1:-now}" in
       fi
       exit 0
     fi
-    # The mark is written before anything is deleted, so a sync that sees the files gone sees it too. Not in the
-    # state — it may be nowhere but here: it waits for the sync that copies it to the trash
-    if { [ -n "$now" ] || grep -qF "$sid" "$st/engine/projects.json" 2>/dev/null; } && take_lock; then
-      trap release_lock EXIT
+    # The mark is written before anything is deleted, so a sync that sees the files gone sees it too. Not all
+    # in the storage: it waits for the sync that copies it to the trash
+    if take_lock && { trap release_lock EXIT; [ -n "$now" ] || forget_sent "$sid"; }; then
       forget_local "$sid" "" "$keep" >/dev/null
       say "Deleted on this Mac; from the storage it goes with the next sync." "Удалена на этом Mac; из хранилища удалю при следующей синхронизации."
     else

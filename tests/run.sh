@@ -698,14 +698,14 @@ run FA now >/dev/null
 check "FA: промпт FB не пришёл" not contains "$T/FA/history.jsonl" "вопрос FB в G6"
 
 say FA -tmp-f $G7 "сессия при выключенной синхронизации"
+say FA -tmp-f $G9 "выключено и открыта"
 run FA now >/dev/null
 run FA off >/dev/null
 check "выключено: удалена на этом Mac" has FA 'Синхронизация выключена' forget $G7 -y
 check "файла нет" test ! -e "$f9/$G7.jsonl"
 check "в хранилище пока есть" inbucket $G7
 check "отменить, когда файлы уже удалены, — нельзя" has FA 'Отменить уже нельзя' forget --cancel $G7
-opn FA $G9
-say FA -tmp-f $G9 "выключено и открыта"
+opn FA $G9   # отправлена до выключения целиком
 check "выключено и открыта: после выхода" has FA 'когда вы из неё выйдете' forget $G9 -y
 cls FA $G9
 printf '{"session_id":"%s"}' $G9 | ss FA hook end
@@ -1150,6 +1150,10 @@ check "forget облегчённой" has SA 'Готово' forget $S7 -y
 check "forget: копии текста здесь больше нет" test ! -e "$T/SA/cache/sessync/full/-tmp-sl2/$S7.jsonl.zst"
 check "forget: метки и оригинала больше нет" sh -c "$(declare -f at); T='$T' here='$here'; ! at SA 'rclone lsf -R ss:originals; rclone lsf -R ss:slim' | grep -qE '$S7.jsonl(.xz|/0)'"
 check "forget: оригинал — в корзине" sh -c "$(declare -f at); T='$T' here='$here'; at SA 'rclone lsf -R ss:trash' | grep -q 'originals/.*$S7.jsonl.zst'"
+S8=58888888-8888-4888-8888-888888888888
+big SA -tmp-sl2 $S8; run SA now >/dev/null; run SB now >/dev/null; ss SA slim run 1 >/dev/null
+ss SA forget $S8 -y >/dev/null; run SB now >/dev/null
+check "forget облегчённой, на B ещё оригинал: удалён, второй копии в корзине нет" sh -c "$(declare -f at); T='$T' here='$here'; test ! -e '$T/SB/projects/-tmp-sl2/$S8.jsonl' && at SA 'rclone lsf -R ss:trash' | grep -q 'originals/.*$S8' && test \$(at SA 'rclone lsf -R --files-only ss:trash' | grep -v /originals/ | grep -c $S8) = 1"
 check "оригиналы старше года удаляются" sh -c "$(declare -f at ss); T='$T' here='$here'; at SA 'rclone mkdir ss:originals/2020-01-01; echo x | rclone rcat ss:originals/2020-01-01/x.xz'; rm -f '$T/SA/state/sessync/originals-cleaned'; ss SA now >/dev/null; ! at SA 'rclone lsf ss:originals' | grep -q 2020-01-01"
 check "slim on / off — в настройках" sh -c "$(declare -f ss); T='$T' here='$here'; ss SA slim on 40 >/dev/null && grep -qx SLIM_DAYS=40 '$T/SA/config/sessync/config' && ss SA slim off >/dev/null && grep -qx SLIM_DAYS=0 '$T/SA/config/sessync/config'"
 check "английский: slim -h" sh -c "$(declare -f ss); T='$T' here='$here'; SESSYNC_LANG=en ss SA slim | grep -q 'make old sessions lighter'"
@@ -1777,6 +1781,120 @@ at PA "printf x | rclone rcat ss:forgotten/$(psid 7).now"; ss PA forget "$(psid 
 check "обычный forget: в корзине, чужой пометки «насовсем» нет" sh -c "$(declare -f at psid ptr pmark); T='$T' here='$here'; test \$(ptr 7 .jsonl) = 1 && pmark 7 '' && ! pmark 7 .now"
 at PA "printf x | rclone rcat ss:forgotten/$(psid 7).now"; run PA restore "$(psid 7)" >/dev/null
 check "restore убирает обе" sh -c "$(declare -f at psid pmark); T='$T' here='$here'; ! pmark 7 '' && ! pmark 7 .now"
+
+echo "== sessync forget: дописанное только здесь не теряется, когда в корзине копия короче"
+usid() { echo "34343434-1111-4111-8111-1111111111$(printf %02d "$1")"; }
+uf() { echo "$T/$1/projects/-tmp-u/$(usid "$2")"; }   # путь сессии без .jsonl
+utr() { at UA "rclone lsf -R --files-only ss:trash" | grep -c "/-tmp-u/$(usid "$1")$2"; }   # файлов в корзине
+ugo() { mkdir -p "$T/s3/$1"; goto UA "$1"; goto UB "$1"; goto UC "$1"; }
+udir() { echo "$T/s3/$1/v1/$(at UA 'rclone cryptdecode --reverse ss: trash' | awk '{print $NF}')"; }
+uhas() {  # uhas M n строка… — в переписке n на M эти строки по порядку, и других нет
+  local f; f="$(uf "$1" "$2").jsonl"; shift 2
+  test "$(jq -r .message.content "$f")" = "$(printf '%s\n' "$@")"
+}
+ago=$(date -v-1d +%F 2>/dev/null || date -d yesterday +%F)
+swset UA UB UC; ugo ut1
+for i in 1 2 3 4 5 6 7 8 9 10; do say UA -tmp-u k$i "общая $i"; done
+for i in 1 2 3 4 5 6 7 8; do say UA -tmp-u "$(usid $i)" "первая $i"; done
+mkdir -p "$(uf UA 7)/tool-results"; echo "вложение" > "$(uf UA 7)/tool-results/t.txt"
+run UA now >/dev/null; run UB now >/dev/null
+
+# То же хранилище: вернули, дописали, забыли снова до сверки (копия в корзине — вчерашняя и сегодняшняя)
+SESSYNC_TEST_TODAY=$ago ss UA forget "$(usid 1)" -y >/dev/null; ss UA forget "$(usid 2)" -y >/dev/null
+for i in 1 2; do run UA restore "$(usid $i)" >/dev/null; say UA -tmp-u "$(usid $i)" "дописано $i"; ss UA forget "$(usid $i)" -y >/dev/null; done
+check "вернули, дописали, забыли: здесь удалены" test ! -e "$(uf UA 1).jsonl" -a ! -e "$(uf UA 2).jsonl"
+check "копия вчерашняя: вся сессия и в сегодняшней папке, срок корзины — от сегодня" test "$(utr 1 '.jsonl$')" = 2
+check "копия сегодняшняя: к ней только хвост" test "$(utr 2 '.jsonl$')$(utr 2 .jsonl/)" = 11
+for i in 1 2; do run UA restore "$(usid $i)" >/dev/null; done
+check "копия вчерашняя: restore возвращает все строки" uhas UA 1 "первая 1" "дописано 1"
+check "копия сегодняшняя: restore возвращает все строки" uhas UA 2 "первая 2" "дописано 2"
+check "без копий-конфликтов" test ! -e "$(uf UA 1).jsonl.conflict1" -a ! -e "$(uf UA 2).jsonl.conflict1"
+
+# Забыта на UA, а на UB дописано и не отправлено; в конце — недописанная строка
+say UB -tmp-u "$(usid 3)" "хвост UB"; printf '{"недописано' > "$T/ucut"; cat "$T/ucut" >> "$(uf UB 3).jsonl"
+cp "$(uf UB 3).jsonl" "$T/u3"
+ss UA forget "$(usid 3)" -y >/dev/null; tr=$(udir ut1); chmod -R u-w "$tr"
+check "хвост в корзину не положить: ошибка" not run UB now
+check "и файл на месте" cmp "$(uf UB 3).jsonl" "$T/u3"
+chmod -R u+w "$tr"; run UB now >/dev/null
+check "повтор: на втором Mac удалена" test ! -e "$(uf UB 3).jsonl"
+run UB restore "$(usid 3)" >/dev/null
+check "неотправленный хвост второго Mac вернулся, до последнего байта" cmp "$(uf UB 3).jsonl" "$T/u3"
+
+# Версии разошлись: на UA дописано одно и отправлено, на UB — другое
+say UA -tmp-u "$(usid 4)" "ветка UA"; run UA now >/dev/null; say UB -tmp-u "$(usid 4)" "ветка UB"
+cp "$(uf UB 4).jsonl" "$T/u4"
+ss UA forget "$(usid 4)" -y >/dev/null; cp "$T/u4" "$(uf UB 4).jsonl"; run UB now >/dev/null
+check "разошлись: на втором Mac удалена" test ! -e "$(uf UB 4).jsonl"
+cp "$T/u4" "$(uf UB 4).jsonl"; run UB now >/dev/null
+check "та же ветка второй раз — копия одна" test "$(utr 4 '.jsonl.conflict')" = 1
+run UA restore "$(usid 4)" >/dev/null
+check "restore возвращает версию хранилища" uhas UA 4 "первая 4" "ветка UA"
+check "и ветку второго Mac рядом" cmp "$(uf UA 4).jsonl.conflict1" "$T/u4"
+
+# Вложение изменилось на втором Mac после сверки
+echo "вложение, правка UB" > "$(uf UB 7)/tool-results/t.txt"
+ss UA forget "$(usid 7)" -y >/dev/null; run UB now >/dev/null
+check "вложение: на втором Mac удалено" test ! -e "$(uf UB 7)"
+run UA restore "$(usid 7)" >/dev/null
+check "вложение: обе версии вернулись" sh -c "cat '$(uf UA 7)/tool-results/'* | grep -qx 'вложение' && cat '$(uf UA 7)/tool-results/'* | grep -qx 'вложение, правка UB'"
+
+# Копия вложения вчерашняя: более новая здешняя версия — под своим именем, более старая — рядом
+d=$(uf UA 11)/tool-results; say UA -tmp-u "$(usid 11)" "первая 11"; mkdir -p "$d"; echo было > "$d/new.txt"; echo было > "$d/old.txt"
+run UA now >/dev/null; run UB now >/dev/null
+d=$(uf UB 11)/tool-results; echo "новее на UB" > "$d/new.txt"; echo "старее на UB" > "$d/old.txt"; touch -t 202001010000 "$d/old.txt"
+SESSYNC_TEST_TODAY=$ago ss UA forget "$(usid 11)" -y >/dev/null; run UB now >/dev/null; run UA restore "$(usid 11)" >/dev/null
+d=$(uf UA 11)/tool-results
+check "вложение новее копии в корзине: вернулась новая версия" contains "$d/new.txt" "новее на UB"
+check "вложение старее: вернулись версия хранилища и здешняя рядом" sh -c "grep -qx было '$d/old.txt' && grep -qx 'старее на UB' '$d/old.txt.conflict1'"
+
+# --now: и длинный хвост второго Mac нигде не остаётся
+say UB -tmp-u "$(usid 5)" "хвост насовсем"
+SESSYNC_TEST_TODAY=$ago ss UA forget "$(usid 5)" -y >/dev/null; ss UA forget "$(usid 5)" --now -y >/dev/null
+run UB now >/dev/null
+check "--now: у второго Mac удалена, копий в корзине нет" test ! -e "$(uf UB 5).jsonl" -a "$(utr 5 '')" = 0
+
+# Другое хранилище: UB помнит, что сессия забыта, у UC — короткая копия, UA её вернул и дописал.
+# Переходят UB, UC, UA
+for m in UA UB UC; do run $m now >/dev/null; done
+ss UA forget "$(usid 6)" -y >/dev/null; run UB now >/dev/null
+run UA restore "$(usid 6)" >/dev/null; run UA now >/dev/null; say UA -tmp-u "$(usid 6)" "дописано 6"
+ugo ut2; run UB now >/dev/null; run UC now >/dev/null
+check "новое хранилище: короткая копия UC уже в корзине" test ! -e "$(uf UC 6).jsonl" -a "$(utr 6 .jsonl)" = 1
+run UA now >/dev/null
+check "новое хранилище: удалена и здесь" test ! -e "$(uf UA 6).jsonl"
+run UA now >/dev/null; run UB now >/dev/null
+run UA restore "$(usid 6)" >/dev/null
+check "новое хранилище: restore возвращает все строки" uhas UA 6 "первая 6" "дописано 6"
+
+# Синхронизация выключена: чего нет в хранилище целиком, остаётся до сверки
+run UA now >/dev/null; say UA -tmp-u "$(usid 8)" "дописано 8"; run UA off >/dev/null
+say UA -tmp-u "$(usid 9)" "не отправлялась 9"; say UA -tmp-u "$(usid 10)" "насовсем 10"
+check "выключено, дописано после сверки: остаётся здесь" has UA 'остаётся здесь до следующей синхронизации' forget "$(usid 8)" -y
+check "выключено, не отправлялась: остаётся здесь" has UA 'остаётся здесь до следующей синхронизации' forget "$(usid 9)" -y
+check "файлы на месте" sh -c "grep -q 'дописано 8' '$(uf UA 8).jsonl' && grep -q 'не отправлялась 9' '$(uf UA 9).jsonl'"
+ss UA _forget_closed "$(usid 9)"
+check "выключено, хук конца: тоже остаётся" test -f "$(uf UA 9).jsonl"
+touch "$(stf UA forget/$(usid 7))"; ss UA _forget_closed "$(usid 7)"
+check "выключено, хук конца, отправленная целиком: удалена" test ! -e "$(uf UA 7).jsonl"
+printf '{"display":"вопрос насовсем","pastedContents":{},"timestamp":1000,"project":"/tmp/u","sessionId":"%s"}\n' "$(usid 4)" >> "$T/UA/history.jsonl"
+echo now > "$(stf UA forget/$(usid 4))"; ss UA _forget_closed "$(usid 4)"
+check "выключено, хук конца, --now: удалена, промпты не сохранены" test ! -e "$(uf UA 4).jsonl" -a ! -e "$(stf UA forgot-prompts/$(usid 4).jsonl)"
+check "выключено, --now: удалена сразу" has UA 'Удалена на этом Mac' forget "$(usid 10)" --now -y
+check "и файла нет" test ! -e "$(uf UA 10).jsonl"
+run UA on >/dev/null; run UA now >/dev/null
+check "включили: удалены" test ! -e "$(uf UA 8).jsonl" -a ! -e "$(uf UA 9).jsonl"
+check "насовсем — без копии" test "$(utr 10 '')" = 0
+for i in 8 9; do run UA restore "$(usid $i)" >/dev/null; done
+check "и restore возвращает их целиком" sh -c "$(declare -f uhas uf usid); T='$T'; uhas UA 8 'первая 8' 'дописано 8' && uhas UA 9 'не отправлялась 9'"
+
+# Синхронизация не удалась (хранилище только для чтения): дописанное остаётся, отправленное удаляется
+run UA now >/dev/null; say UA -tmp-u "$(usid 9)" "дописано 9"; chmod -R u-w "$T/s3/ut2"
+check "сбой сверки, дописанное: удалю при следующей" has UA 'при следующей синхронизации' forget "$(usid 9)" -y
+check "и файл на месте" contains "$(uf UA 9).jsonl" "дописано 9"
+check "сбой сверки, отправленная целиком: удалена" has UA 'Удалена на этом Mac' forget "$(usid 8)" -y
+chmod -R u+w "$T/s3/ut2"; run UA now >/dev/null; run UA restore "$(usid 9)" >/dev/null
+check "повтор и restore: все строки" uhas UA 9 "не отправлялась 9" "дописано 9"
 
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }

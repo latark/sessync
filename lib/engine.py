@@ -46,9 +46,10 @@ than --max-delete percent of deletions stop the sync until the user decides (lik
 sessync forget: a session asked for here (--forget DIR/<id>) gets a mark in the storage
 (--tombs REMOTE/<id>) once it is closed, and then on every Mac its files are deleted here, and its
 objects in the storage go to the trash — sessync restore brings it back until the trash is cleaned;
-it is never sent or received again while the mark is there. A file that is only on this Mac, not in the
-storage nor in its trash (it was brought back, and the storage changed), is copied to the trash before
-it is deleted. Asked for with "now" in DIR/<id>: the one deletion without the trash — the objects go at
+it is never sent or received again while the mark is there. What is only on this Mac — a file that is not
+in the storage nor in its trash (it was brought back, and the storage changed), or lines written after the
+last sync — is copied to the trash before it is deleted: a tail to the copy of the same day, or the whole
+file; if the versions differ, next to it as <file>.conflictN. Asked for with "now" in DIR/<id>: the one deletion without the trash — the objects go at
 once, and its copies in the trash too; REMOTE/<id>.now tells the other Macs to keep no copy. While it
 is open on a Mac, nothing of it changes there.
 
@@ -536,6 +537,7 @@ class RFile:
         self.segs = []
         self.chain = []
         self.L = 0
+        self.at = None   # (bases, tails) — where its objects are, if not in the storage itself: the trash
 
     def finish(self):
         if self.base is not None:
@@ -662,6 +664,8 @@ class Engine:
                 with open(os.path.join(d, name, maps.alias_name(path)), "w", encoding="utf-8") as f:
                     f.write(self.host + "\n")
                 new += 1
+        if new and self.a.sent:
+            raise Fail(tx("a new folder name waits for a sync", "новое имя папки ждёт синхронизации"))
         if new:
             rclone("copy", d, self.a.folders, "--no-check-dest")
         try:
@@ -1067,12 +1071,13 @@ class Engine:
     def pieces(self, key, rf, a, b):
         """Where bytes [a, b) of the file are: (path, offset, count, whole object, key for the batch)."""
         out, B = [], rf.base[0]
+        rbase, rseg = rf.at or (self.rbase, self.rseg)
         if a < B:
-            out.append((f"{self.rbase}/{key}", a, min(b, B) - a, a == 0 and b >= B, ("b", key)))
+            out.append((f"{rbase}/{key}", a, min(b, B) - a, a == 0 and b >= B, ("b", key)))
         for s in rf.chain:
             lo, hi = max(a, s.off), min(b, s.end)
             if lo < hi:
-                out.append((f"{self.rseg}/{key}/{s.name}", lo - s.off, hi - lo,
+                out.append((f"{rseg}/{key}/{s.name}", lo - s.off, hi - lo,
                             lo == s.off and hi == s.end, ("s", f"{key}/{s.name}")))
         if sum(p[2] for p in out) != b - a:
             raise Fail(tx("part of the file is missing in the storage: ", "в хранилище нет части файла ") + key)
@@ -1381,7 +1386,7 @@ class Engine:
         shutil.rmtree(self.work, ignore_errors=True)
         os.makedirs(self.work)
         try:
-            return self.sync()
+            return self.sent(self.a.sent) if self.a.sent else self.sync()
         finally:
             shutil.rmtree(self.work, ignore_errors=True)
 
@@ -1524,8 +1529,9 @@ class Engine:
         or at once, asked for "now". Never sent, never received."""
         if l is not None:
             self.forget_here.append(key)
-            if sid not in self.gone and (rf is None or rf.base is None):
-                self.forget_only.append(key)
+            st = self.files.get(key)
+            if sid not in self.gone and not self.in_storage(key, st, l, rf):
+                self.forget_only.append((key, st, l))
         if rf is not None and sid in self.gone:
             if rf.base is not None:
                 self.pending.append(["b", key])
@@ -1534,38 +1540,173 @@ class Engine:
             self.forget_there.append(key)
         self.files.pop(key, None)
 
+    def in_storage(self, key, st, l, rf):
+        """The storage has all of this file, up to its last byte, by the state of the last sync. Only a
+        sure yes: anything else is compared with the trash after the storage's copy went there."""
+        if rf is None or rf.base is None or st is None:
+            return False
+        if kind_of(key) != "log":
+            return self.unchanged(key, st, l)
+        if l.size != st["s"] or not self.local_valid(l.path, st, l):
+            return False
+        # slimmed on another Mac: this is the original, it goes to the trash from originals/
+        if key in self.marks and l.size == self.marks[key][0] and st["sig"].startswith(self.marks[key][1]):
+            return True
+        return self.remote_valid(key, st, rf)
+
+    @staticmethod
+    def unchanged(key, st, l):
+        """Not touched here since the last sync: what the storage had then, or what came after it, is newer."""
+        kind = kind_of(key)
+        if st is None:
+            return False
+        if kind == "link":
+            return l.target == st.get("target")
+        return (l.size, l.mtime) == (st.get("size"), st.get("mtime")) and (kind != "log" or l.size == st["s"])
+
+    def in_trash(self, sids):
+        """Copies of these sessions' files in the trash: the latest of each, the one sessync restore takes
+        ({key: (day, file)}), and the files whose originals (sessync slim) are there."""
+        root, tree, inc = self.a.trash.rsplit("/", 1)[0], self.a.tree, []
+        for sid in sorted(sids):
+            inc += ["--include", f"/*/{tree}/*/{sid}.*", "--include", f"/*/{tree}/*/{sid}/**",
+                    "--include", f"/*/seg/{tree}/*/{sid}.*/**", "--include", f"/*/seg/{tree}/*/{sid}/**",
+                    "--include", f"/*/originals/*/*/{sid}.*", "--include", f"/*/originals/*/*/{sid}/**"]
+        days, segs, originals = {}, [], set()
+        for it in listing(root, *inc):
+            day, top, rest = it["Path"].split("/", 2)
+            if top == tree:
+                if rest not in days or day > days[rest][0]:
+                    days[rest] = (day, RFile())
+                    days[rest][1].base = (it["Size"], it.get("ModTime", ""))
+            elif top == "seg":
+                segs.append((day, rest.split("/", 1)[1], it["Size"]))
+            else:
+                originals.add(os.path.splitext(rest.split("/", 1)[1])[0])
+        for day, path, size in segs:
+            key, _, name = path.rpartition("/")
+            seg = parse_seg(name, size, "")
+            if seg and key in days and days[key][0] == day:
+                days[key][1].segs.append(seg)
+        for day, rf in days.values():
+            rf.at = (f"{root}/{day}/{tree}", f"{root}/{day}/seg/{tree}")
+            rf.finish()
+        return days, originals
+
+    def same_copy(self, key, path, rf):
+        """A file that is not a transcript, and its copy in the trash: the same content."""
+        size = os.path.getsize(path)
+        return size == rf.base[0] and file_sig(path, size) == sha(self.read_range(key, rf, max(0, size - W), size)) \
+            and self.read_range(key, rf, 0, size) == self.whole(path)
+
+    @staticmethod
+    def whole(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def newer_than_copy(self, key, path, rf):
+        """By the time the file had on its Mac: a listing has only when the copy was made."""
+        p = subprocess.run(["rclone", "lsjson", f"{rf.at[0]}/{key}"], capture_output=True)
+        if p.returncode != 0:
+            raise Fail(f"rclone lsjson: {p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        there = [mtime_of(it.get("ModTime")) for it in json.loads(p.stdout or b"[]")]
+        return bool(there) and there[0] is not None and os.stat(path).st_mtime > there[0]
+
+    def place_in_trash(self, key, path, st, l, there, originals):
+        """What of this file the trash lacks: None — nothing, or (day, key, from): the file from byte "from"
+        — 0, all of it, or a tail to the copy of that day. Another version is there — <file>.conflictN."""
+        today = self.a.trash.rsplit("/", 1)[1]
+        if key not in there:
+            return today, key, 0
+        day, rf = there[key]
+        kind, size = kind_of(key), os.lstat(path).st_size
+        if kind == "link":
+            return None
+        if kind == "log":
+            if key in originals and self.unchanged(key, st, l):
+                return None   # slimmed on another Mac, the original is in the trash
+            c = rf.L if size > rf.L else complete_end(path, size, 0)
+            if c == 0 or self.same_at(key, path, rf, c):
+                if size <= rf.L:
+                    return None
+                # a tail, not a new base: another Mac may be moving the storage's base there right now
+                return (day, key, rf.L) if day >= today else (today, key, 0)
+        elif self.unchanged(key, st, l) or self.same_copy(key, path, rf):
+            return None
+        elif day < today and self.newer_than_copy(key, path, rf):
+            return today, key, 0
+        n, taken = 1, set(self.forget_here)
+        while f"{key}.conflict{n}" in there or f"{key}.conflict{n}" in taken:
+            name = f"{key}.conflict{n}"
+            if name in there and self.same_copy(name, path, there[name][1]):
+                return None   # put there by an interrupted run
+            n += 1
+        return today, f"{key}.conflict{n}", 0
+
     def keep_only(self):
-        """Files of forgotten sessions that the storage doesn't have: a copy in the trash before they are
-        deleted here — unless one is there already, from the Mac that moved them there. Can't look or can't
+        """What of the forgotten sessions' files is only here — a file, or lines written after the last
+        sync — goes to the trash before they are deleted here. The latest copy there is compared, the one
+        sessync restore takes: by length, and by the signature of the common part. Can't look or can't
         copy — an error: nothing is deleted, the next run tries again."""
         if not self.forget_only:
             return
         if not self.a.trash:
             raise Fail(tx("deletion without a trash", "удаление без корзины"))
-        inc = []
-        for sid in sorted({sid_of(k) for k in self.forget_only}):
-            inc += ["--include", f"/*/{self.a.tree}/*/{sid}.*", "--include", f"/*/{self.a.tree}/*/{sid}/**"]
-        there = {it["Path"].split("/", 2)[2] for it in listing(self.a.trash.rsplit("/", 1)[0], *inc)}
-        keys = [k for k in self.forget_only if k not in there]
-        if not keys:
-            return
-        d = os.path.join(self.work, "forget")
-        for key in keys:
-            path, out = self.path_of(key), os.path.join(d, key)
+        there, originals = self.in_trash({sid_of(k) for k, _, _ in self.forget_only})
+        d, sids, n = os.path.join(self.work, "forget"), set(), 0
+        for key, st, l in self.forget_only:
+            path = l.path
+            put = self.place_in_trash(key, path, st, l, there, originals)
+            if not put:
+                continue
+            day, name, a = put
+            out = os.path.join(d, day, self.a.tree, name)
             if key.endswith(LINK):
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 with open(out, "wb") as f:
                     f.write(os.fsencode(os.readlink(path)))
+            elif a:
+                end = os.path.getsize(path)
+                copy_range(path, os.path.join(d, day, "seg", self.a.tree, name,
+                                              f"{a:016d}-{end:016d}-0-{file_sig(path, end)[:12]}-{self.host}"), a, end)
             else:
-                st = os.stat(path)
-                clone_prefix(path, out, st.st_size)
-                os.utime(out, ns=(st.st_mtime_ns, st.st_mtime_ns))
-        rclone("copy", d, f"{self.a.trash}/{self.a.tree}", "--no-check-dest")
+                ls = os.stat(path)
+                clone_prefix(path, out, ls.st_size)
+                os.utime(out, ns=(ls.st_mtime_ns, ls.st_mtime_ns))
+            sids.add(sid_of(key))
+            n += 1
+        if not n:
+            return
+        rclone("copy", d, self.a.trash.rsplit("/", 1)[0], "--no-check-dest")
         # its prompts go to the trash too, as on the Mac where it was asked for (forget_settle)
-        sids = {sid_of(k) for k in keys}
         self.forgot = [(sid, "mark" if sid in sids else kind) for sid, kind in self.forgot]
         log(tx("forgotten sessions (sessync forget), only here, a copy to the trash: ",
-               "забытые сессии (sessync forget), были только здесь, копия в корзину: ") + str(len(keys)) + tx(" files", " файлов"))
+               "забытые сессии (sessync forget), были только здесь, копия в корзину: ") + str(n) + tx(" files", " файлов"))
+
+    def sent(self, sid):
+        """sessync forget while sync is off: may this session's files be deleted here at once? 0 — the
+        storage has every byte of them, 4 — not sure. Writes nothing."""
+        here = set()
+        for top in os.scandir(self.root):
+            if top.is_dir(follow_symlinks=False):
+                for fn in os.listdir(top.path):
+                    if fn == sid or fn.startswith(sid + "."):   # as cmd_forget_local
+                        p = os.path.join(top.path, fn)
+                        if os.path.isdir(p) and not os.path.islink(p):
+                            for dp, dns, fns in os.walk(p):
+                                here.update(os.path.join(dp, x) for x in fns + dns
+                                            if x in fns or os.path.islink(os.path.join(dp, x)))
+                        else:
+                            here.add(p)
+        here = {p for p in here if not ignored(os.path.basename(p))}
+        if not here:
+            return 0
+        self.load_map()
+        rem, loc = self.remote(), self.local_files()
+        for key, l in loc.items():
+            if l.path in here and self.in_storage(key, self.files.get(key), l, rem.get(key)):
+                here.discard(l.path)
+        return 4 if here else 0
 
     def do_forget(self, rem):
         if self.forget_there:
@@ -2735,6 +2876,7 @@ def main():
     s.add_argument("--tombs", metavar="REMOTE")    # forgotten sessions, marks in the storage: REMOTE/<session id>
     s.add_argument("--forgot-out")
     s.add_argument("--forgotten-out")
+    s.add_argument("--sent", metavar="SESSION")    # no sync, only: does the storage have all of it (0) or not (4)
     s.add_argument("--own", metavar="KEY")         # prompt history: this Mac's file; the others' are only received
     s.add_argument("--slim-marks", metavar="REMOTE")   # storage format 4: marks of slimmed transcripts
     s.add_argument("--originals", metavar="REMOTE")    # where originals go, REMOTE/<date>/<file>.zst|.xz
