@@ -46,8 +46,10 @@ than --max-delete percent of deletions stop the sync until the user decides (lik
 sessync forget: a session asked for here (--forget DIR/<id>) gets a mark in the storage
 (--tombs REMOTE/<id>) once it is closed, and then on every Mac its files are deleted here, and its
 objects in the storage go to the trash — sessync restore brings it back until the trash is cleaned;
-it is never sent or received again while the mark is there. Asked for with "now" in DIR/<id>: the
-one deletion without the trash — the objects go at once, and its copies in the trash too. While it
+it is never sent or received again while the mark is there. A file that is only on this Mac, not in the
+storage nor in its trash (it was brought back, and the storage changed), is copied to the trash before
+it is deleted. Asked for with "now" in DIR/<id>: the one deletion without the trash — the objects go at
+once, and its copies in the trash too; REMOTE/<id>.now tells the other Macs to keep no copy. While it
 is open on a Mac, nothing of it changes there.
 
 Prompt history (--own KEY, this Mac's file): each Mac writes only its own file, so the others' are
@@ -121,6 +123,7 @@ RU = os.environ.get("SESSYNC_LANG") == "ru"
 LINK = ".rclonelink"
 SEG_RE = re.compile(r"^(\d{16})-(\d{16})-([01])-([0-9a-f]{12})-(.+)$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NOW = ".now"   # <id>.now next to the mark of a forgotten session: for good, no copy in the trash
 FORK_NS = uuid.UUID("5e55c0de-b4a7-4c1e-9d2f-0f0f5e55c0de")   # branch ids: uuid5 in this namespace
 SERVICE = ("<command-name>", "<command-message>", "<command-args>", "<local-command-")
 MARK_RE = re.compile(r"^(\d{16})-([0-9a-f]{32})-(\d{16})-([0-9a-f]{32})-(\d{4}-\d\d-\d\d)$")
@@ -156,9 +159,9 @@ def rclone(*args, out=None):
         raise Fail(f"rclone {' '.join(args[:2])}: " + tx("code", "код") + f" {p.returncode}")
 
 
-def listing(remote):
+def listing(remote, *args):
     p = subprocess.run(["rclone", "lsjson", "-R", "--files-only", "--fast-list", "--use-server-modtime",
-                        "--no-mimetype", remote], capture_output=True)
+                        "--no-mimetype", remote, *args], capture_output=True)
     if p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace")
         if "directory not found" in err:
@@ -573,7 +576,8 @@ class Engine:
         self.rem, self.opened = {}, set()
         self.held, self.forks = {}, []   # open sessions waiting for another Mac's lines; new branches
         self.tombs, self.forgot, self.forget_here, self.forget_there = set(), [], [], []   # sessync forget
-        self.now = set()
+        self.now, self.gone = set(), set()   # "now": asked for here; asked for on any Mac
+        self.forget_only = []
         self.forget_slim = []
         self.marks = {}                     # slimmed transcripts: key → (L0, sig0, L1, sig1, date, name)
         self.slimmed, self.slim_saved = 0, 0
@@ -1492,26 +1496,37 @@ class Engine:
             with open(os.path.join(self.a.forget, sid), encoding="utf-8") as f:
                 if "now" in f.read().split():
                     self.now.add(sid)
-        self.tombs = {it["Path"] for it in listing(self.a.tombs) if UUID_RE.match(it["Path"])}
-        new = sorted(asked - self.tombs - opened)
-        if new:
-            d = os.path.join(self.work, "tombs")
-            os.makedirs(d)
-            for sid in new:
-                with open(os.path.join(d, sid), "w", encoding="utf-8") as f:
-                    f.write(f"{self.host} {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n")
-            rclone("copy", d, self.a.tombs, "--no-check-dest")
-            self.tombs.update(new)
+        names = {it["Path"] for it in listing(self.a.tombs)}
+        self.tombs = {n for n in names if UUID_RE.match(n)}
+        self.gone = {n[:-len(NOW)] for n in names if n.endswith(NOW)}
+        new = asked - self.tombs - opened
+        # left by an older version's restore, which doesn't know it: not what is asked for this time
+        for sid in sorted((new & self.gone) - self.now):
+            rclone("deletefile", f"{self.a.tombs}/{sid}{NOW}")
+            self.gone.discard(sid)
+        # "now" first: with the mark alone another Mac would keep a copy in the trash
+        for what, sids in ((NOW, self.now - self.gone - opened), ("", new)):
+            if sids:
+                d = os.path.join(self.work, "tombs" + what)
+                os.makedirs(d)
+                for sid in sids:
+                    with open(os.path.join(d, sid + what), "w", encoding="utf-8") as f:
+                        f.write(f"{self.host} {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n")
+                rclone("copy", d, self.a.tombs, "--no-check-dest")
+        self.tombs |= new
+        self.gone = (self.gone & self.tombs) | self.now
         self.forgot = [(sid, "now" if sid in self.now else "mark" if sid in asked else "tomb")
                        for sid in sorted((asked | self.tombs) - opened)]
         return asked | self.tombs
 
     def forget_key(self, key, sid, l, rf):
         """A file of a forgotten session: deleted here, its objects in the storage go to the trash —
-        or at once, asked for "now" here. Never sent, never received."""
+        or at once, asked for "now". Never sent, never received."""
         if l is not None:
             self.forget_here.append(key)
-        if rf is not None and sid in self.now:
+            if sid not in self.gone and (rf is None or rf.base is None):
+                self.forget_only.append(key)
+        if rf is not None and sid in self.gone:
             if rf.base is not None:
                 self.pending.append(["b", key])
             self.pending.extend(["s", f"{key}/{s.name}"] for s in rf.segs)
@@ -1519,12 +1534,46 @@ class Engine:
             self.forget_there.append(key)
         self.files.pop(key, None)
 
+    def keep_only(self):
+        """Files of forgotten sessions that the storage doesn't have: a copy in the trash before they are
+        deleted here — unless one is there already, from the Mac that moved them there. Can't look or can't
+        copy — an error: nothing is deleted, the next run tries again."""
+        if not self.forget_only:
+            return
+        if not self.a.trash:
+            raise Fail(tx("deletion without a trash", "удаление без корзины"))
+        inc = []
+        for sid in sorted({sid_of(k) for k in self.forget_only}):
+            inc += ["--include", f"/*/{self.a.tree}/*/{sid}.*", "--include", f"/*/{self.a.tree}/*/{sid}/**"]
+        there = {it["Path"].split("/", 2)[2] for it in listing(self.a.trash.rsplit("/", 1)[0], *inc)}
+        keys = [k for k in self.forget_only if k not in there]
+        if not keys:
+            return
+        d = os.path.join(self.work, "forget")
+        for key in keys:
+            path, out = self.path_of(key), os.path.join(d, key)
+            if key.endswith(LINK):
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(os.fsencode(os.readlink(path)))
+            else:
+                st = os.stat(path)
+                clone_prefix(path, out, st.st_size)
+                os.utime(out, ns=(st.st_mtime_ns, st.st_mtime_ns))
+        rclone("copy", d, f"{self.a.trash}/{self.a.tree}", "--no-check-dest")
+        # its prompts go to the trash too, as on the Mac where it was asked for (forget_settle)
+        sids = {sid_of(k) for k in keys}
+        self.forgot = [(sid, "mark" if sid in sids else kind) for sid, kind in self.forgot]
+        log(tx("forgotten sessions (sessync forget), only here, a copy to the trash: ",
+               "забытые сессии (sessync forget), были только здесь, копия в корзину: ") + str(len(keys)) + tx(" files", " файлов"))
+
     def do_forget(self, rem):
         if self.forget_there:
             self.to_trash(self.forget_there, rem)
             log(tx("forgotten sessions (sessync forget), to the trash and out of the storage: ",
                    "забытые сессии (sessync forget), в корзину и из хранилища: ")
                 + str(len(self.forget_there)) + tx(" files", " файлов"))
+        self.keep_only()
         n = 0
         for key in self.forget_here:
             path = self.path_of(key)
@@ -1574,7 +1623,7 @@ class Engine:
         names = [it["Path"] for it in listing(self.a.originals)]
         names = [x for x in names if sid_of(x.partition("/")[2]) in sids]
         marks = [f"{key}/{self.marks[key][5]}" for key in self.forget_slim]
-        kept = [x for x in names if sid_of(x.partition("/")[2]) not in self.now]
+        kept = [x for x in names if sid_of(x.partition("/")[2]) not in self.gone]
         lst = os.path.join(self.work, "forget-originals.txt")
         for args, x in ((("copy", self.a.originals, f"{self.a.trash}/originals"), kept if self.a.trash else []),
                         (("delete", self.a.originals), names), (("delete", self.a.slim_marks), marks)):
@@ -1830,7 +1879,7 @@ class Engine:
     def outputs(self):
         """For sessync: open sessions that wait for another Mac's lines (id, that Mac), new branches
         (id, title), forgotten sessions settled here (id, mark or now — asked for here, tomb — on
-        another Mac), all the forgotten ones (id)."""
+        another Mac), all the forgotten ones (id, and id.now — for good)."""
         for path, rows in ((self.a.held_out, self.held.items()), (self.a.forks_out, self.forks),
                            (self.a.forgot_out, self.forgot)):
             if path:
@@ -1838,7 +1887,7 @@ class Engine:
                     f.write("".join(f"{x}\t{y}\n" for x, y in rows))
         if self.a.forgotten_out and self.a.tombs:
             with open(self.a.forgotten_out, "w", encoding="utf-8") as f:
-                f.write("".join(sid + "\n" for sid in sorted(self.tombs)))
+                f.write("".join(x + "\n" for x in sorted(self.tombs | {sid + NOW for sid in self.gone & self.tombs})))
 
     def do_gets(self):
         if not self.gets:
