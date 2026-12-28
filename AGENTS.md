@@ -49,12 +49,16 @@ put that text into their `~/.claude/CLAUDE.md`. This file is about changing the 
    deletes its files, `keep_only` compares each with the storage and then with the latest copy in the
    trash, by length and signature, never by name alone: a missing file goes there whole, missing lines
    as a tail of that copy (or whole, if the copy is of an earlier day), a version that differs as
-   `<file>.conflictN`; can't look or copy — nothing is deleted. With sync off or failed, files go at once
+   `<file>.conflictN` (a link — by its target, `<link>.conflictN.rclonelink`); can't look or copy — nothing
+   is deleted. Right before each unlink `same_entry` compares the file with the version the plan saw: changed —
+   it stays and the engine ends with code 1; `forget-local --since` refuses (code 4) if a file of the session
+   was written after the check began (`forget_since`). With sync off or failed, files go at once
    only if `engine sync --sent` says the storage has them whole. Every
    Mac drops its copy and its prompts. Nothing of it is sent or received while the mark is there
    (resync and `deletes --undo` don't bring it back); only `sessync restore` takes the mark out,
    before putting the files back. `--now` is the one exception to the trash: the user asks for no
-   copy, so its objects go at once and its copies in the trash too, and `forgotten/<id>.now`, written before
+   copy, so its objects go at once and its copies in the trash too, the prompts kept in `$st/forgot-prompts`
+   go, `same_entry` and `--since` don't hold its files, and `forgotten/<id>.now`, written before
    the mark, tells the other Macs to keep none (it moves to another storage with the marks, `forgotten-all`). On this Mac the local mark
    (`$st/forget/<id>`) is written before anything is deleted; `--cancel` only while nothing is.
    Deletions in the storage are first saved to `pending` in the engine state, then done: an

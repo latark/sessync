@@ -369,7 +369,8 @@ version contains the previous one whole.
   written on a Mac after its last sync, another version of the file — is copied there first; a version
   that differs comes back next to the session as `<id>.jsonl.conflict1`. While sync is off
   (`sessync off`), a session that the storage may not have whole stays here until the next sync, and
-  `sessync forget` says so. Claude Code's own files
+  `sessync forget` says so. So does a session written to while it was being deleted: the command ends
+  with an error, and the next sync finishes it. Claude Code's own files
   of it (`/rewind` checkpoints, the temporary folder) don't come back. For a conversation that must
   leave no copy at all: `sessync forget <id> --now` — no trash, and its earlier copies there go too.
 
@@ -487,8 +488,11 @@ sessions deleted again.
   deletes its own copy and takes its prompts out of the history, and doesn't send or receive that
   session while the mark is there; the mark stays for good. `sessync restore` takes it away. Before
   deleting, the Mac compares its files with the copy in the trash, by length and signature, and adds
-  what the copy lacks; if that fails, nothing is deleted until the next sync. With `--now` it is the
-  one deletion without the trash.
+  what the copy lacks; if that fails, nothing is deleted until the next sync. Right before deleting a
+  file it checks the size and the time once more: changed meanwhile — the file stays until the next
+  sync. What is left is the instant between that check and the deletion, and a program that keeps the
+  deleted file open: a line written then is lost. With `--now` it is the one deletion without the
+  trash, and without that check.
 - **Prompt history.** Each Mac has its own file in the storage (Mac name plus the start of its
   hardware UUID) and only that Mac writes it, appending its new prompts; the others only receive it.
   On each Mac all these files are merged line by line, without repeats. When `sessync forget` takes

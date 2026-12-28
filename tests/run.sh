@@ -1896,6 +1896,107 @@ check "сбой сверки, отправленная целиком: удал�
 chmod -R u+w "$T/s3/ut2"; run UA now >/dev/null; run UA restore "$(usid 9)" >/dev/null
 check "повтор и restore: все строки" uhas UA 9 "не отправлялась 9" "дописано 9"
 
+echo "== sessync forget: дописанное во время самого удаления"
+# rclone и python3 — подставные: выполняют настоящую команду, а строку в переписку дописывают после вызова
+# rclone (файл at) или перед вызовом движка (файл py), подходящего под образец
+w=$T/late; mkdir -p "$w/src/bin"; ln -s "$here/lib" "$w/src/lib"
+sed "s|^export PATH=\"|&$w:|" "$here/bin/sessync" > "$w/src/bin/sessync"; chmod +x "$w/src/bin/sessync"
+cat > "$w/rclone" <<W
+#!/bin/bash
+"$(PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v rclone)" "\$@"; r=\$?
+if [ -s "$w/at" ] && [ -f "\$(cat "$w/file")" ] && printf '%s' "\$*" | grep -qE "\$(cat "$w/at")"; then cat "$w/line" >> "\$(cat "$w/file")"; echo 1 >> "$w/n"; fi
+exit \$r
+W
+cat > "$w/python3" <<W
+#!/bin/bash
+if [ -s "$w/py" ] && printf '%s' "\$*" | grep -qE "\$(cat "$w/py")"; then : > "$w/py"; cat "$w/line" >> "\$(cat "$w/file")"; echo 1 >> "$w/n"; fi
+exec "$(PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v "${SESSYNC_PYTHON:-python3}")" "\$@"
+W
+chmod +x "$w/rclone" "$w/python3"
+late() {  # late at|py ОБРАЗЕЦ n команда… — VA выполняет команду, а в сессию n в этот миг дописывают строку
+  local what=$1 pat=$2 n=$3; shift 3
+  : > "$w/at"; : > "$w/py"; : > "$w/n"; uf VA "$n" | sed 's/$/.jsonl/' | tr -d '\n' > "$w/file"
+  printf '{"type":"user","message":{"role":"user","content":"в последний миг %s"},"sessionId":"%s"}\n' "$n" "$(usid "$n")" > "$w/line"
+  printf '%s' "$pat" > "$w/$what"
+  (here=$w/src; export SESSYNC_PYTHON="$w/python3"; ss VA "$@"); local r=$?
+  : > "$w/at"; : > "$w/py"; return $r
+}
+back() { run VA now && test ! -e "$(uf VA "$1").jsonl" && run VA restore "$(usid "$1")"; }   # повтор удалил, restore вернул
+vtr() { at VA "rclone lsf -R --files-only ss:trash" | grep -c "$(usid "$1")"; }
+vprompt() { printf '{"display":"%s","pastedContents":{},"timestamp":1000,"project":"/tmp/u","sessionId":"%s"}\n' "$2" "$(usid "$1")" >> "$T/VA/history.jsonl"; }
+kept() { stf VA "forgot-prompts/$(usid "$1").jsonl"; }
+swset VA VB; mkdir -p "$T/s3/ut3"; goto VA ut3; goto VB ut3
+for i in 1 2 3 4 5 6 7 8 9 10; do say VA -tmp-u k$i "общая $i"; done
+for i in 21 22 23 24 25 26 27 28 29; do say VA -tmp-u "$(usid $i)" "первая $i"; done
+mkdir -p "$(uf VA 29)/d"; ln -s /цель/общая "$(uf VA 29)/d/l"; ln -s /цель/та-же "$(uf VA 29)/d/m"
+run VA now >/dev/null; run VB now >/dev/null
+
+say VA -tmp-u "$(usid 21)" "дописано 21"
+late at '^copy .*/forget ss:trash' 21 forget "$(usid 21)" -y >/dev/null; r=$?
+check "строка во время копии хвоста в корзину: код не 0" test $r -ne 0
+check "и файл на месте, со строкой" uhas VA 21 "первая 21" "дописано 21" "в последний миг 21"
+check "причина в журнале" has VA 'изменился, пока сессию удаляли' log
+check "повтор и restore: все строки" back 21
+check "и ни одной лишней" uhas VA 21 "первая 21" "дописано 21" "в последний миг 21"
+late at 'ss:trash' 22 forget "$(usid 22)" -y >/dev/null; r=$?
+check "сессия в хранилище целиком, строка во время переноса в корзину: код не 0" test $r -ne 0
+check "и файл на месте" contains "$(uf VA 22).jsonl" "в последний миг 22"
+cp "$(uf VA 22).jsonl" "$T/v22"
+check "повтор и restore — тот же файл" back 22
+check "до последнего байта" cmp "$(uf VA 22).jsonl" "$T/v22"
+touch "$(stf VA forget/$(usid 23))"
+late py 'forget-local' 23 now >/dev/null; r=$?
+check "строка между движком и удалением остального: дописали, код не 0" test $r -ne 0 -a -s "$w/n"
+check "и файл на месте" contains "$(uf VA 23).jsonl" "в последний миг 23"
+check "метка на месте: следующая синхронизация повторит" test -f "$(stf VA forget/$(usid 23))"
+check "повтор и restore" back 23
+check "первая строка и последняя вернулись" sh -c "cat '$(uf VA 23)'.jsonl* | grep -q 'первая 23' && cat '$(uf VA 23)'.jsonl* | grep -q 'в последний миг 23'"
+
+# Синхронизация выключена или не удалась: строка между вопросом к хранилищу и удалением
+vprompt 25 "вопрос 25"; run VA now >/dev/null; run VA off >/dev/null
+late py 'forget-local' 24 forget "$(usid 24)" -y > "$T/v24"; r=$?
+check "выключено, строка после сверки с хранилищем: код не 0" test $r -ne 0 -a -s "$w/n"
+check "сказано, что остаётся здесь" contains "$T/v24" "остаётся здесь до следующей синхронизации"
+check "и файл на месте" uhas VA 24 "первая 24" "в последний миг 24"
+touch "$(stf VA forget/$(usid 26))"; late py 'forget-local' 26 _forget_closed "$(usid 26)"
+check "выключено, хук конца: файл на месте" uhas VA 26 "первая 26" "в последний миг 26"
+late py 'forget-local' 27 forget "$(usid 27)" --now -y >/dev/null; r=$?
+check "выключено, --now: копия не нужна, удалена сразу" test $r -eq 0 -a -s "$w/n" -a ! -e "$(uf VA 27).jsonl"
+
+# Забыли при выключенной синхронизации, потом — насовсем: промптов здесь не остаётся
+ss VA forget "$(usid 25)" -y >/dev/null
+check "выключено: промпты ждут корзины" contains "$(kept 25)" "вопрос 25"
+ss VA forget "$(usid 25)" --now -y >/dev/null
+check "потом --now: промптов на этом Mac нет" test ! -e "$(kept 25)"
+cp "$T/VA/projects/-tmp-u/k1.jsonl" "$(kept 25)"; echo now > "$(stf VA forget/$(usid 25))"; ss VA _forget_closed "$(usid 25)"
+check "хук конца, --now: тоже нет" test ! -e "$(kept 25)"
+cp "$T/VA/projects/-tmp-u/k1.jsonl" "$(kept 25)"   # осталось от прежней версии
+vprompt 28 "вопрос 28"; ss VA forget "$(usid 28)" -y >/dev/null; ss VB forget "$(usid 28)" --now -y >/dev/null
+check "28: промпты ждут корзины, а на другом Mac просили насовсем" test -s "$(kept 28)"
+run VA on >/dev/null; run VA now >/dev/null
+check "включили: промптов нет" test ! -e "$(kept 25)" -a ! -e "$(kept 28)"
+check "ни здесь, ни в корзине" test "$(vtr 25)$(vtr 28)" = 00
+for i in 24 26; do run VA restore "$(usid $i)" >/dev/null; done
+check "включили и restore: все строки" uhas VA 24 "первая 24" "в последний миг 24"
+check "и после хука конца" uhas VA 26 "первая 26" "в последний миг 26"
+
+run VA now >/dev/null; say VA -tmp-u "$(usid 26)" "дописано 26"; run VA now >/dev/null; chmod -R u-w "$T/s3/ut3"
+late py 'forget-local' 26 forget "$(usid 26)" -y > "$T/v26"; r=$?
+check "сбой сверки, строка после вопроса к хранилищу: код не 0" test $r -ne 0 -a -s "$w/n"
+check "сказано, что при следующей" contains "$T/v26" "при следующей синхронизации"
+check "и файл на месте" contains "$(uf VA 26).jsonl" "в последний миг 26"
+chmod -R u+w "$T/s3/ut3"
+
+# Ссылка: на втором Mac она ведёт в другое место
+run VA now >/dev/null; run VB now >/dev/null
+rm "$(uf VB 29)/d/l"; ln -s /цель/другая "$(uf VB 29)/d/l"
+ss VA forget "$(usid 29)" -y >/dev/null; run VB now >/dev/null
+check "ссылка: на втором Mac удалена" test ! -e "$(uf VB 29)"
+run VA restore "$(usid 29)" >/dev/null
+check "ссылка: вернулась версия хранилища" test "$(readlink "$(uf VA 29)/d/l")" = /цель/общая
+check "и ссылка второго Mac рядом — тоже ссылкой" test "$(readlink "$(uf VA 29)/d/l.conflict1")" = /цель/другая
+check "у той же ссылки копии нет" test ! -L "$(uf VA 29)/d/m.conflict1"
+
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }
 hostid_ok() { env -u SESSYNC_HOST bash -c "source '$here/bin/sessync' version >/dev/null; host_id" | grep -Eq -- '-[0-9A-F]{8}$'; }

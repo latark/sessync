@@ -726,12 +726,14 @@ CLAUDE_TMP=${SESSYNC_CLAUDE_TMP:-/tmp/claude-$(id -u)}   # Claude Code's tempora
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 # $1 — session id (closed); $2 — log (the main one by default); $3 — a file to keep its prompts in,
-# for the trash. Prints "files prompts"
+# for the trash; $4 — the forget_since file: one of its files was written after it — nothing is deleted,
+# code 4 (not given with "now": no copy is wanted). Prints "files prompts"
 forget_local() {
   local out log=${2:-$logf}
   out=$(engine forget-local "$1" --config "$cfg" --history-dir "$st/history" --own "$(host_id).jsonl" \
     --cache "${XDG_CACHE_HOME:-$HOME/.cache}/sessync/find" --tmp "$CLAUDE_TMP" \
-    ${3:+--keep "$3" --home "$HOME" --canon "$(canon_home)" --names "$st/map.json"} --log "$log" 2>>"$log") || return 1
+    ${3:+--keep "$3" --home "$HOME" --canon "$(canon_home)" --names "$st/map.json"} \
+    ${4:+--since "$4"} --log "$log" 2>>"$log") || return
   rm -f "$st/open/$1"
   printf '%s\n' "$out"
 }
@@ -752,18 +754,28 @@ forget_sent() {
     ${map[@]+"${map[@]}"} --log "$logf" >/dev/null 2>>"$logf"
 }
 
+# The moment a check of what may be deleted begins, as a file's time (finer than date's seconds). Under the lock
+forget_since() { since="$st/forget-since"; touch "$since"; }
+
 # After the engine: forgotten sessions closed here (id, kind). Asked for here (mark, now): every time,
 # then its mark goes; a mark — its prompts go to the trash first. Forgotten on another Mac (tomb):
-# once. A session whose mark left the storage (sessync restore) is no longer counted as forgotten
+# once. A session whose mark left the storage (sessync restore) is no longer counted as forgotten.
+# "now", asked for on any Mac: no copy of its prompts either, the one kept here while sync was off goes.
+# Code 1 — a session is still here: written to after the engine was done with it
 forget_settle() {
-  local sid kind keep
+  local sid kind keep since left=0
   mkdir -p "$st/forgot-prompts"
   while IFS=$'\t' read -r sid kind; do
     [[ $sid =~ $UUID_RE ]] || continue
     [ "$kind" = tomb ] && grep -qx "$sid" "$st/forgotten" 2>/dev/null && continue
-    keep=""
-    [ "$kind" = mark ] && keep="$st/forgot-prompts/$sid.jsonl"
-    forget_local "$sid" "$st/run.log" "$keep" >/dev/null || continue
+    keep="" since="$st/forget-since"
+    if [ "$kind" = now ] || grep -qxF "$sid.now" "$st/forgotten-all" 2>/dev/null; then
+      since=""
+      rm -f "$st/forgot-prompts/$sid.jsonl"
+    elif [ "$kind" = mark ]; then
+      keep="$st/forgot-prompts/$sid.jsonl"
+    fi
+    forget_local "$sid" "$st/run.log" "$keep" "$since" >/dev/null || { [ $? -eq 4 ] && left=1; continue; }
     if [ -s "$keep" ]; then
       rclone copyto "$keep" "ss:trash/$(today)/history/$sid/$HOST.jsonl" 2>>"$st/run.log" || continue
     fi
@@ -775,6 +787,7 @@ forget_settle() {
     grep -Fx -f "$st/forgotten-all" "$st/forgotten" > "$st/forgotten.tmp" 2>/dev/null
     mv -f "$st/forgotten.tmp" "$st/forgotten"
   fi
+  return $left
 }
 
 session_open() {  # $1 — session id: open in claude on this Mac (Claude Code's registry, sessync's list)
@@ -910,8 +923,9 @@ sync_locked() {
   : > "$st/forgot-run"
   # SESSYNC_OPEN_SID — the session claude -r has just opened (it may not be registered yet);
   # SESSYNC_CLOSING_SID — the one whose claude is exiting: wait for it, then its file is free
-  local t0 open=() slim=()
+  local t0 since open=() slim=()
   t0=$(date +%s)
+  forget_since
   # Storage format 4: every Mac follows the marks of slimmed transcripts; a Mac that slims also makes them
   if [ "${STORE_FORMAT:-0}" -ge "$FORMAT_SLIM" ] || [ -n "$SLIM_DRY" ]; then
     slim=(--slim-marks ss:slim --originals ss:originals --full "$FULL")
@@ -936,7 +950,7 @@ sync_locked() {
     ${map[@]+"${map[@]}"} ${slim[@]+"${slim[@]}"} --log "$st/run.log" 2>>"$st/run.log"); rc=$?
   local up=0 down=0 bup=0 bdown=0 hist_ok=1
   [ $rc -eq 0 ] && read -r up down bup bdown < <(printf '%s\n' "$res")   # not <<<, as in conflicts --delete
-  [ $rc -eq 0 ] && forget_settle
+  [ $rc -eq 0 ] && { forget_settle || rc=1; }
   merge_history || hist_ok=""
   local set_rc=0
   [ $rc -eq 0 ] && { sync_settings; set_rc=$?; }
@@ -1319,9 +1333,10 @@ case "${1:-now}" in
     trap release_lock EXIT
     mkdir -p "$st/forgot-prompts"
     keep="$st/forgot-prompts/$sid.jsonl"
-    if grep -qw now "$st/forget/$sid"; then keep=""
+    forget_since
+    if grep -qw now "$st/forget/$sid"; then keep="" since=""; rm -f "$st/forgot-prompts/$sid.jsonl"
     elif ! forget_sent "$sid"; then exit 0; fi   # something is only here: the next sync, with a copy in the trash
-    forget_local "$sid" "" "$keep" >/dev/null ;;
+    forget_local "$sid" "" "$keep" "$since" >/dev/null ;;
 
   forget)  # a session: here, in the storage, on the other Macs, its prompts; in the trash until it is cleaned
     shift; yes="" cancel="" now="" ident=""
@@ -1401,6 +1416,8 @@ case "${1:-now}" in
     fi
     mkdir -p "$st/forget" "$st/forgot-prompts"
     printf '%s%s\n' "$(date '+%F %T')" "${now:+ now}" > "$st/forget/$sid"
+    # for good — its prompts too, kept here by an earlier forget while sync was off
+    [ -n "$now" ] && rm -f "$st/forgot-prompts/$sid.jsonl"
     if [ "$sid" = "${CLAUDE_CODE_SESSION_ID:-}" ] || session_open "$sid"; then
       say "The session is open: it goes once you leave it (/exit), and until then it is not synced. Undo: sessync forget --cancel $sid" \
         "Сессия открыта: удалю её, когда вы из неё выйдете (/exit), а до тех пор она не синхронизируется. Отменить: sessync forget --cancel $sid"
@@ -1411,12 +1428,14 @@ case "${1:-now}" in
     if [ -f "$st/off" ]; then
       take_lock wait || { say "A sync is running — try again in a couple of minutes" "Идёт синхронизация — повторите через пару минут"; exit 1; }
       trap release_lock EXIT
-      if [ -z "$now" ] && ! forget_sent "$sid"; then
+      forget_since; rc=1
+      if [ -n "$now" ]; then since=""; elif ! forget_sent "$sid"; then rc=0; fi
+      # rc 0 — not all in the storage; 1 — it has all, but the session was written to while that was checked
+      if [ $rc -eq 0 ] || ! forget_local "$sid" "" "$keep" "$since" >/dev/null; then
         say "Sync is off, and the storage may not have all of this session: it stays here until the next sync, which copies it to the trash first (sessync on)." \
           "Синхронизация выключена, а в хранилище сессия, возможно, не целиком: она остаётся здесь до следующей синхронизации — та сначала положит копию в корзину (sessync on)."
-        exit 0
+        exit $rc
       fi
-      forget_local "$sid" "" "$keep" >/dev/null
       say "Deleted on this Mac. Sync is off: from the storage and your other Macs it goes with the next sync (sessync on)." \
         "Удалена на этом Mac. Синхронизация выключена: из хранилища и с других Mac удалю при следующей синхронизации (sessync on)."
       exit 0
@@ -1434,11 +1453,14 @@ case "${1:-now}" in
     fi
     # The mark is written before anything is deleted, so a sync that sees the files gone sees it too. Not all
     # in the storage: it waits for the sync that copies it to the trash
-    if take_lock && { trap release_lock EXIT; [ -n "$now" ] || forget_sent "$sid"; }; then
-      forget_local "$sid" "" "$keep" >/dev/null
+    if take_lock && { trap release_lock EXIT; forget_since; [ -n "$now" ] && since=""; [ -n "$now" ] || forget_sent "$sid"; } \
+      && { forget_local "$sid" "" "$keep" "$since" >/dev/null || { rc=1; false; }; }; then
       say "Deleted on this Mac; from the storage it goes with the next sync." "Удалена на этом Mac; из хранилища удалю при следующей синхронизации."
     else
       say "It goes with the next sync." "Удалю её при следующей синхронизации."
+      report $rc
+      [ $rc -eq 75 ] && rc=0   # another sync is running and will run again for this one
+      exit $rc
     fi
     report $rc
     exit 0 ;;

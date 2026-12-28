@@ -241,6 +241,20 @@ def same_whole(path, l):
     return (st.st_size, st.st_mtime_ns) == (l.size, l.mtime)
 
 
+def same_entry(path, l):
+    """What is at path is still the version the plan saw: the size, the time, a link's target. Nothing
+    there — yes: nothing to lose."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) != (l.kind == "link"):
+            return False
+        if l.kind == "link":
+            return (os.readlink(path), st.st_mtime_ns) == (l.target, l.mtime)
+    except FileNotFoundError:
+        return True
+    return (st.st_size, st.st_mtime_ns) == (l.size, l.mtime)
+
+
 def copy_range(src, dst, a, b):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     with open(src, "rb") as f, open(dst, "wb") as o:
@@ -577,7 +591,7 @@ class Engine:
         self.del_remote, self.del_local, self.insync = [], [], set()
         self.rem, self.opened = {}, set()
         self.held, self.forks = {}, []   # open sessions waiting for another Mac's lines; new branches
-        self.tombs, self.forgot, self.forget_here, self.forget_there = set(), [], [], []   # sessync forget
+        self.tombs, self.forgot, self.forget_here, self.forget_there = set(), [], {}, []   # sessync forget
         self.now, self.gone = set(), set()   # "now": asked for here; asked for on any Mac
         self.forget_only = []
         self.forget_slim = []
@@ -1461,7 +1475,7 @@ class Engine:
         self.do_gets()
         self.do_puts()
         self.do_deletes(rem)
-        self.do_forget(rem)
+        late = self.do_forget(rem)
         # own tails left out of the chain (a losing branch, leftovers of folding) are garbage
         for key in self.insync:
             rf = rem.get(key)
@@ -1480,7 +1494,7 @@ class Engine:
                     + tx(" — here, in the storage and in its trash", " — здесь, в хранилище и в его корзине"))
         self.outputs()
         print(self.up, self.down, self.bup, self.bdown)
-        return 0
+        return 1 if late else 0   # not done: a session to forget is still here
 
     def open_now(self):
         """Sessions open in claude on this Mac: Claude Code's registry and sessync's own hooks."""
@@ -1528,7 +1542,7 @@ class Engine:
         """A file of a forgotten session: deleted here, its objects in the storage go to the trash —
         or at once, asked for "now". Never sent, never received."""
         if l is not None:
-            self.forget_here.append(key)
+            self.forget_here[key] = l   # deleted only while it is this version (do_forget)
             st = self.files.get(key)
             if sid not in self.gone and not self.in_storage(key, st, l, rf):
                 self.forget_only.append((key, st, l))
@@ -1594,7 +1608,11 @@ class Engine:
         return days, originals
 
     def same_copy(self, key, path, rf):
-        """A file that is not a transcript, and its copy in the trash: the same content."""
+        """A file that is not a transcript, and its copy in the trash: the same content. A link — the
+        same target."""
+        if kind_of(key) == "link":
+            t = os.fsencode(os.readlink(path))
+            return len(t) == rf.base[0] and t == self.read_range(key, rf, 0, len(t))
         size = os.path.getsize(path)
         return size == rf.base[0] and file_sig(path, size) == sha(self.read_range(key, rf, max(0, size - W), size)) \
             and self.read_range(key, rf, 0, size) == self.whole(path)
@@ -1620,8 +1638,6 @@ class Engine:
             return today, key, 0
         day, rf = there[key]
         kind, size = kind_of(key), os.lstat(path).st_size
-        if kind == "link":
-            return None
         if kind == "log":
             if key in originals and self.unchanged(key, st, l):
                 return None   # slimmed on another Mac, the original is in the trash
@@ -1633,15 +1649,17 @@ class Engine:
                 return (day, key, rf.L) if day >= today else (today, key, 0)
         elif self.unchanged(key, st, l) or self.same_copy(key, path, rf):
             return None
-        elif day < today and self.newer_than_copy(key, path, rf):
+        elif kind != "link" and day < today and self.newer_than_copy(key, path, rf):
             return today, key, 0
-        n, taken = 1, set(self.forget_here)
-        while f"{key}.conflict{n}" in there or f"{key}.conflict{n}" in taken:
-            name = f"{key}.conflict{n}"
+        # a link's copy stays a link: <file>.conflictN.rclonelink
+        stem, end = (key[:-len(LINK)], LINK) if kind == "link" else (key, "")
+        n = 1
+        while f"{stem}.conflict{n}{end}" in there or f"{stem}.conflict{n}{end}" in self.forget_here:
+            name = f"{stem}.conflict{n}{end}"
             if name in there and self.same_copy(name, path, there[name][1]):
                 return None   # put there by an interrupted run
             n += 1
-        return today, f"{key}.conflict{n}", 0
+        return today, f"{stem}.conflict{n}{end}", 0
 
     def keep_only(self):
         """What of the forgotten sessions' files is only here — a file, or lines written after the last
@@ -1709,15 +1727,24 @@ class Engine:
         return 4 if here else 0
 
     def do_forget(self, rem):
+        """→ how many files stay here: changed since the plan, so what the storage and the trash have was
+        compared with an older version. The next run copies the new lines to the trash first. "now" —
+        no copy is wanted: they go as they are. Left open: the moment between same_entry and unlink,
+        and a program that keeps the file open and writes into it after that."""
         if self.forget_there:
             self.to_trash(self.forget_there, rem)
             log(tx("forgotten sessions (sessync forget), to the trash and out of the storage: ",
                    "забытые сессии (sessync forget), в корзину и из хранилища: ")
                 + str(len(self.forget_there)) + tx(" files", " файлов"))
         self.keep_only()
-        n = 0
-        for key in self.forget_here:
+        n, late = 0, set()
+        for key, l in self.forget_here.items():
             path = self.path_of(key)
+            if sid_of(key) not in self.gone and not same_entry(path, l):
+                late.add(key)
+                log(tx("changed while it was being forgotten — stays until the next sync: ",
+                       "изменился, пока сессию удаляли, — остаётся до следующей синхронизации: ") + key)
+                continue
             try:
                 os.unlink(path)
                 n += 1
@@ -1753,6 +1780,9 @@ class Engine:
         if n:
             log(tx("forgotten sessions (sessync forget), deleted here: ",
                    "забытые сессии (sessync forget), удалено здесь: ") + str(n) + tx(" files", " файлов"))
+        sids = {sid_of(key) for key in late}
+        self.forgot = [(sid, kind) for sid, kind in self.forgot if sid not in sids]
+        return len(late)
 
     def forget_originals(self):
         """The originals of forgotten sessions: to the trash (not "now"), then out of the storage, and
@@ -2665,6 +2695,21 @@ def drop_lines(path, sids):
     raise Fail(tx("the file keeps changing: ", "файл всё время меняется: ") + path)
 
 
+def written_since(path, t):
+    """A file at path, or in the folder path, was written at time t (ns) or later."""
+    found = [path]
+    if os.path.isdir(path) and not os.path.islink(path):
+        found = [os.path.join(dp, x) for dp, dns, fns in os.walk(path) for x in fns + dns
+                 if x in fns or os.path.islink(os.path.join(dp, x))]
+    for p in found:
+        try:
+            if not ignored(os.path.basename(p)) and os.lstat(p).st_mtime_ns >= t:
+                return True
+        except FileNotFoundError:
+            pass
+    return False
+
+
 def cmd_forget_local(a):
     """sessync forget, on this Mac: the session's files in the projects folder, what Claude Code keeps
     for it elsewhere (files and folders named after its id: session-env, file-history, todos, debug,
@@ -2672,7 +2717,8 @@ def cmd_forget_local(a):
     alone refer to), its lines in this Mac's own history file for the storage, its text in the
     search index. The session must be closed. --keep FILE: its prompts are appended there first, with
     the project folders under the storage's home (--home here, --canon there), for sessync restore.
-    Prints how many files and prompts went."""
+    --since FILE (touched when the check that lets the session's files go began): one of them was
+    written after it — exit code 4, nothing is deleted. Prints how many files and prompts went."""
     sid = a.sid
     if not UUID_RE.match(sid):
         return 1
@@ -2700,11 +2746,18 @@ def cmd_forget_local(a):
             return []
 
     cfg = a.config
-    projects = os.path.join(cfg, "projects")
-    for d in dirs(projects):
-        for fn in os.listdir(d):
-            if fn == sid or fn.startswith(sid + "."):   # <id>.jsonl, its copies and link, the <id>/ folder
-                rm(os.path.join(d, fn))
+    # <id>.jsonl, its copies and link, the <id>/ folder
+    files = [os.path.join(d, fn) for d in dirs(os.path.join(cfg, "projects")) for fn in os.listdir(d)
+             if fn == sid or fn.startswith(sid + ".")]
+    if a.since:
+        t = os.lstat(a.since).st_mtime_ns
+        for p in files:
+            if written_since(p, t):
+                log(tx("changed while it was being forgotten — stays until the next sync: ",
+                       "изменился, пока сессию удаляли, — остаётся до следующей синхронизации: ") + p)
+                return 4
+    for p in files:
+        rm(p)
     for d in dirs(cfg):
         if os.path.basename(d) in ("projects", "plugins"):
             continue
@@ -2917,6 +2970,7 @@ def main():
     g.add_argument("--cache")
     g.add_argument("--tmp")
     g.add_argument("--keep")
+    g.add_argument("--since", metavar="FILE")
     g.add_argument("--home")
     g.add_argument("--canon")
     g.add_argument("--names", metavar="FILE")
