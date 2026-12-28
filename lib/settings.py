@@ -16,11 +16,15 @@ STATE keeps the sha256 of what was last the same here and in the storage, for a 
     changed on the other — the change wins and the file comes back;
   - more than --max-delete percent deleted at once — exit code 3, nothing is changed (deletes --undo / --apply).
 A part that is no longer chosen is forgotten in STATE, never deleted anywhere.
+Just before writing, the storage is listed again, and what another Mac has changed since waits for the next
+run. A window stays between that list and rclone copy (seconds): a storage has no "write if unchanged" that
+rclone could use. Two Macs that send the same file in it — the last one wins there, and the other takes that
+version with its next sync: its own is replaced without a conflict copy.
 
 settings.json is not the same file on every Mac. In the storage it has no hooks of sessync (their path
 depends on how it was installed) and no cleanupPeriodDays (each Mac keeps its own, sessync raises it);
 paths under the home folder are under the storage's home folder. When it arrives, this Mac's own come back in, and
-the previous file is kept as settings.json.bak-sessync-<time>. Without anything of the user's in it, it
+the previous file is kept as settings.json.bak-sessync-<time> (the last BACKUPS of them). Without anything of the user's in it, it
 counts as absent.
 
 Links: a part that is itself a link (a dotfiles folder) is followed, a link inside a part is not: it is
@@ -54,7 +58,9 @@ FOLDERS = ("skills", "agents", "commands", "rules", "hooks", "output-styles", "p
 JUNK_DIRS = (".git", "node_modules", ".venv", "venv", "__pycache__")
 JUNK = (".DS_Store", "*.sessync.tmp", "*.bak-sessync-*", "*.pyc", "*.conflict[0-9]", "*.conflict[0-9][0-9]")
 SECRET = (".env", ".env.*", "*.env", ".envrc", ".netrc", ".npmrc", ".pypirc", "*.pem", "*.key", "*.p12", "id_rsa*",
-          "id_ed25519*", "*credentials*.json", "client_secret*.json", "token.json", "secrets.*")
+          "id_dsa*", "id_ecdsa*", "id_ed25519*", "*credentials*.json", "client_secret*.json", "token.json", "*.token", "secrets",
+          "secrets.*")
+BACKUPS = 10   # copies of settings.json (.bak-sessync-<time>) that stay
 OURS = re.compile(r"(cc-sync|sessync) hook")
 
 
@@ -273,8 +279,21 @@ def scan(cfg, parts, left=None):
     return found
 
 
-def write(path, data, seen):
-    """data into path, only if what is there is still what was seen (None — nothing). False — it changed."""
+def back_up(path):
+    """A copy next to the file, and only the last BACKUPS copies stay (install and sessync's own count too)."""
+    shutil.copy2(path, path + time.strftime(".bak-sessync-%Y%m%d-%H%M%S"))
+    d, name = os.path.split(path)
+    old = re.compile(re.escape(name) + r"\.bak-sessync-\d{8}-\d{6}")
+    for n in sorted(n for n in os.listdir(d) if old.fullmatch(n))[:-BACKUPS]:
+        try:
+            os.unlink(os.path.join(d, n))
+        except OSError as e:
+            log(tx("settings: an old copy stays: ", "настройки: старая копия осталась: ") + str(e))
+
+
+def write(path, data, seen, backup=False):
+    """data into path, only if what is there is still what was seen (None — nothing). False — it changed.
+    backup — keep the previous file (settings.json; path is where a link leads, its name may be another)."""
     if read(path) != seen:
         return False
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -285,8 +304,8 @@ def write(path, data, seen):
         shutil.copymode(path, tmp)
     elif data.startswith(b"#!"):
         os.chmod(tmp, 0o700)
-    if os.path.basename(path) == "settings.json" and seen is not None:
-        shutil.copy2(path, path + time.strftime(".bak-sessync-%Y%m%d-%H%M%S"))
+    if backup and seen is not None:
+        back_up(path)
     os.replace(tmp, path)
     return True
 
@@ -463,7 +482,7 @@ class Sync:
             if read(os.path.join(inc, key)) is None:
                 continue
             data = self.fetched(key, raw.get(key))
-            if not write(path_of(self.cfg, key), data, raw.get(key)):
+            if not write(path_of(self.cfg, key), data, raw.get(key), key == "settings.json"):
                 continue   # changed here during the run: compared again next time
             self.st[key] = [there[key], remote[key]]
             self.save()
@@ -504,7 +523,7 @@ class Sync:
         for key in keys:
             path = path_of(self.cfg, key)
             if key == "settings.json":   # this Mac's hooks and retention stay
-                if not write(path, to_here(key, b"{}", self.a.home, self.a.canon, raw[key]), raw[key]):
+                if not write(path, to_here(key, b"{}", self.a.home, self.a.canon, raw[key]), raw[key], True):
                     continue
             else:
                 if read(path) != raw[key]:
@@ -528,7 +547,8 @@ def cmd_put(a):
     now = read(path)
     if now is not None and to_storage(a.key, now, a.home, a.canon) is not None:
         return 4
-    return 0 if write(path, to_here(a.key, new, a.home, a.canon, now), now) else 4
+    return 0 if write(path, to_here(a.key, new, a.home, a.canon, now), now,
+                      a.key == "settings.json") else 4
 
 
 def cmd_git(cfg):

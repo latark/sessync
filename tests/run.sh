@@ -1492,6 +1492,152 @@ at SLA "rclone copyto '$T/evil' ss:settings/projects/evil.jsonl && rclone copyto
 run SLB now >/dev/null
 check "лишнее в хранилище (не часть настроек, секрет) не принимается" test ! -e "$T/SLB/projects/evil.jsonl" -a ! -e "$T/SLB/skills/k/.env"
 
+# папка-ссылка внутри части: файл по этому пути из хранилища не пишется в чужую папку
+mkdir -p "$T/outside" "$T/SLB/skills/k"; ln -s "$T/outside" "$T/SLB/skills/k/ref"
+echo "сквозь папку" > "$T/evil"; at SLA "rclone copyto '$T/evil' ss:settings/skills/k/ref/deep/f.md && rclone copyto '$T/evil' ss:settings/skills/k/ref/f.md" 2>/dev/null
+run SLB now >/dev/null
+check "сквозь папку-ссылку внутри части не пишем" test -z "$(ls -A "$T/outside")"
+check "и файлы в хранилище целы" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; nhas SLB skills/k/ref/f.md && nhas SLB skills/k/ref/deep/f.md"
+check "restore сквозь папку-ссылку не пишет" sh -c "! python3 -I '$here/lib/settings.py' put skills/k/ref/f.md '$T/evil' '$T/SLB' --home /h --canon /h && test -z \"\$(ls -A '$T/outside')\""
+
+echo "== Настройки: settings.json — ссылка на файл с другим именем, прежние версии — не без предела"
+mkdir -p "$T/s3/bbak" "$T/dots2"
+for m in SBA SBB; do mac $m; setconf $m bbak; echo SETTINGS=all >> "$T/$m/config/sessync/config"; done
+echo '{"cleanupPeriodDays": 36500, "model": "opus"}' > "$T/dots2/claude.json"; rm "$T/SBA/settings.json"; ln -s "$T/dots2/claude.json" "$T/SBA/settings.json"
+run SBA now >/dev/null; run SBB now >/dev/null
+jq '.model = "haiku"' "$T/SBB/settings.json" > "$T/sbb.json"; cat "$T/sbb.json" > "$T/SBB/settings.json"
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do echo "$i" > "$T/dots2/claude.json.bak-sessync-202001$i-000000"; done
+echo "своя" > "$T/dots2/claude.json.bak-sessync-моя"; echo "чужая" > "$T/dots2/other.json.bak-sessync-20200101-000000"
+run SBB now >/dev/null; run SBA now >/dev/null
+check "ссылка цела, правка — в файле по ней" sh -c "test -L '$T/SBA/settings.json' && jq -e '.model == \"haiku\"' '$T/dots2/claude.json'"
+check "прежняя версия сохранена рядом с файлом" sh -c "grep -l opus '$T/dots2'/claude.json.bak-sessync-2*"
+check "прежних версий — последние 10" test "$(ls "$T/dots2" | grep -c '^claude.json.bak-sessync-2')" = 10
+check "убраны самые старые" test ! -e "$T/dots2/claude.json.bak-sessync-20200103-000000" -a -e "$T/dots2/claude.json.bak-sessync-20200104-000000"
+check "другие файлы рядом не тронуты" test -e "$T/dots2/claude.json.bak-sessync-моя" -a -e "$T/dots2/other.json.bak-sessync-20200101-000000"
+
+echo "== Настройки: секреты по имени; правка другого Mac между сверкой и отправкой"
+mkdir -p "$T/SBA/skills/s/secrets" "$T/SBA/skills/s/tokens"
+echo k > "$T/SBA/skills/s/secrets/key.txt"; echo k > "$T/SBA/skills/s/api.token"; echo k > "$T/SBA/skills/s/id_dsa"; echo k > "$T/SBA/skills/s/id_ecdsa"
+echo "не секрет" > "$T/SBA/skills/s/tokens/README.md"; echo "не секрет" > "$T/SBA/skills/s/secrets-howto"
+run SBA now >/dev/null
+check "папка secrets, *.token, id_dsa, id_ecdsa не едут, похожие имена едут" test "$(nst SBA | grep '^skills/' | LC_ALL=C sort | tr '\n' ' ')" = "skills/s/secrets-howto skills/s/tokens/README.md "
+check "settings называет папку secrets" has SBA 'похоже на ключ: skills/s/secrets/key.txt' settings
+# «Другой Mac» пишет ровно перед повторной сверкой: list() вызывается второй раз
+mkdir -p "$T/race/cfg/agents" "$T/race/store/agents"
+for f in put del both free; do echo "было $f" > "$T/race/cfg/agents/$f.md"; echo "было $f" > "$T/race/store/agents/$f.md"; done
+cat > "$T/race.py" <<'EOP'
+import argparse, os, sys
+sys.path.insert(0, sys.argv[1])
+import settings
+root = sys.argv[2]
+cfg, store = root + "/cfg", root + "/store"
+def args():
+    return argparse.Namespace(cfg=cfg, remote=store, state=root + "/state.json", work=root + "/work", trash=root + "/trash",
+                              home="/h", canon="/h", mode="normal", max_delete=50, deleted_out=None, conflicts_out=None)
+def put(p, text):
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text)
+assert settings.Sync(args(), ["agents"]).run() == 0
+put(cfg + "/agents/put.md", "правка здесь")
+put(cfg + "/agents/free.md", "правка без гонки")
+os.unlink(cfg + "/agents/del.md")
+put(store + "/agents/both.md", "раньше на другом Mac")
+os.utime(store + "/agents/both.md", (1e9, 1e9))
+put(cfg + "/agents/both.md", "правка здесь, новее")
+real, calls = settings.Sync.list, []
+def listed(self):
+    calls.append(1)
+    if len(calls) == 2:
+        for n in ("put", "del", "both"):
+            put(f"{store}/agents/{n}.md", "только что на другом Mac")
+    return real(self)
+settings.Sync.list = listed
+assert settings.Sync(args(), ["agents"]).run() == 0
+for n in ("put", "del", "both"):
+    with open(f"{store}/agents/{n}.md", encoding="utf-8") as f:
+        assert f.read() == "только что на другом Mac", n
+with open(store + "/agents/free.md", encoding="utf-8") as f:
+    assert f.read() == "правка без гонки"
+with open(cfg + "/agents/put.md", encoding="utf-8") as f:
+    assert f.read() == "правка здесь"
+EOP
+check "другой Mac успел записать: его версия не затёрта и не удалена, остальное ушло" python3 -I "$T/race.py" "$here/lib" "$T/race"
+
+echo "== Смена хранилища: первая сверка с новым ничего не удаляет"
+# Два Mac на старом хранилище; у NA есть то, чего NB и новое хранилище не видели. Первым переходит NB
+N1=12121212-1111-4111-8111-111111111111   # забыта на NA, на NB ещё есть
+stid() { cat "$(stf "$1" engine/storage)" 2>/dev/null; }
+swset() { for m in "$@"; do mac $m; setconf $m bold; echo SETTINGS=all >> "$T/$m/config/sessync/config"; done; }
+goto() { sed "s/^BUCKET=.*/BUCKET=$2/" "$T/$1/config/sessync/config" > "$T/$1.conf"; cat "$T/$1.conf" > "$T/$1/config/sessync/config"; }
+nprompt() { printf '{"display":"%s","pastedContents":{},"timestamp":%s,"project":"/tmp/n","sessionId":"%s"}\n' "$2" "$3" "$4" >> "$T/$1/history.jsonl"; }
+intact() {  # intact M — у M всё, что было на обоих Mac до смены
+  local x=$T/$1
+  for i in 1 2 3 4; do test -f "$x/projects/-tmp-n/c$i.jsonl" && test -f "$x/agents/c$i.md" || return 1; done
+  grep -q "только на NA" "$x/projects/-tmp-n/onlya.jsonl" && grep -q "вложение NA" "$x/projects/-tmp-n/onlya/tool-results/t.txt" \
+    && grep -q "агент NA" "$x/agents/onlya.md" && grep -q "агент NB" "$x/agents/onlyb.md" && test -f "$x/projects/-tmp-n/onlyb.jsonl" \
+    && grep -q "промпт NA" "$x/history.jsonl" && grep -q "промпт NB" "$x/history.jsonl"
+}
+swfill() {  # swfill A B — общее на обоих, потом своё у каждого, ещё не виденное другим
+  local a=$1 b=$2 i
+  for i in 1 2 3 4; do say $a -tmp-n c$i "общая $i"; mkdir -p "$T/$a/agents"; echo "агент $i" > "$T/$a/agents/c$i.md"; done
+  say $a -tmp-n $N1 "разовая переписка"; nprompt $a "разовый промпт" 1000 $N1
+  run $a now >/dev/null; run $b now >/dev/null
+  say $a -tmp-n onlya "только на NA"; mkdir -p "$T/$a/projects/-tmp-n/onlya/tool-results"; echo "вложение NA" > "$T/$a/projects/-tmp-n/onlya/tool-results/t.txt"
+  echo "агент NA" > "$T/$a/agents/onlya.md"; nprompt $a "промпт NA" 2000 onlya
+  run $a forget $N1 -y >/dev/null 2>&1; run $a now >/dev/null
+  say $b -tmp-n onlyb "только на NB"; echo "агент NB" > "$T/$b/agents/onlyb.md"; nprompt $b "промпт NB" 3000 onlyb
+}
+mkdir -p "$T/s3/bold" "$T/s3/bnew"
+swset NA NB; swfill NA NB
+check "до смены: сессия забыта на NA, на NB ещё есть" test ! -e "$T/NA/projects/-tmp-n/$N1.jsonl" -a -e "$T/NB/projects/-tmp-n/$N1.jsonl"
+check "записано, о каком хранилище состояние; ни пароля, ни адреса в нём нет" sh -c "grep -Eqx '[0-9a-f]{64}' '$(stf NA engine/storage)'"
+goto NB bnew; check "NB переходит первым" run NB now
+goto NA bnew
+# обрыв: в новое хранилище нельзя записать, первая сверка NA не проходит
+chmod -R a-w "$T/s3/bnew/v1"
+check "NA: обрыв первой сверки — ошибка" not run NA now
+chmod -R u+w "$T/s3/bnew/v1"
+check "NA: и ничего не потеряно" test -f "$T/NA/projects/-tmp-n/onlya.jsonl" -a -f "$T/NA/agents/onlya.md" -a -f "$T/NA/projects/-tmp-n/c1.jsonl"
+check "NA: повтор проходит" run NA now
+check "NA: сессии, вложения, настройки и промпты на месте, чужие пришли" intact NA
+run NB now >/dev/null
+check "NB: получил всё от NA через новое хранилище" intact NB
+check "ничего не удалялось: корзина — только забытая сессия" sh -c "$(declare -f at); T='$T' here='$here'; ! at NA 'rclone lsf -R --files-only ss:trash' | grep -v -q $N1"
+check "забытая на NA сессия не вернулась" test ! -e "$T/NA/projects/-tmp-n/$N1.jsonl" -a ! -e "$T/NB/projects/-tmp-n/$N1.jsonl"
+check "и её промпт тоже" sh -c "! grep -q 'разовый промпт' '$T/NA/history.jsonl' '$T/NB/history.jsonl'"
+check "копий и веток смена не создала" sh -c "! find '$T/NA' '$T/NB' -name '*.conflict*' | grep -q . && test ! -s '$(stf NA forks)'"
+check "дальше — ничего не гоняется" has NA 'отправлено файлов 0, получено 0' now
+mac NC; setconf NC bnew; echo SETTINGS=all >> "$T/NC/config/sessync/config"; run NC now >/dev/null
+check "новый Mac берёт из нового хранилища всё, и промпты" intact NC
+rm "$T/NA/projects/-tmp-n/c1.jsonl" "$T/NA/agents/c1.md"; run NA now >/dev/null; run NB now >/dev/null
+check "после первой сверки удаления снова синхронизируются" test ! -e "$T/NB/projects/-tmp-n/c1.jsonl" -a ! -e "$T/NB/agents/c1.md"
+
+# Промпты Mac, который на новое хранилище не перешёл, уносит другой
+mkdir -p "$T/s3/bret"; goto NC bret; run NC now >/dev/null
+mac ND; setconf ND bret; run ND now >/dev/null
+check "в новом хранилище и промпты Mac, который туда не перешёл" sh -c "grep -q 'промпт NA' '$T/ND/history.jsonl' && grep -q 'промпт NB' '$T/ND/history.jsonl'"
+
+# То же хранилище опустошили: состояние больше не о нём
+mkdir -p "$T/s3/bwipe"; goto NC bwipe; run NC now >/dev/null
+rm -rf "$T/s3/bwipe"; mkdir -p "$T/s3/bwipe"
+check "опустошённое хранилище наполняется заново" run NC now
+check "и здесь ничего не удалено" test -f "$T/NC/projects/-tmp-n/onlya.jsonl" -a -f "$T/NC/agents/onlya.md"
+check "в хранилище снова всё" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; nhas NC agents/onlya.md && at NC 'rclone lsf -R --files-only ss:projects' | grep -q onlya.jsonl"
+# Состояние от прежней версии (без записи о хранилище), адрес тот же: удаления ходят как раньше
+rm "$(stf NC engine/storage)" "$T/NC/agents/c2.md" "$T/NC/projects/-tmp-n/c2.jsonl"; run NC now >/dev/null
+check "обновление версии — не смена хранилища" sh -c "$(declare -f at nst nhas); T='$T' here='$here'; test ! -e '$T/NC/agents/c2.md' && ! nhas NC agents/c2.md && ! at NC 'rclone lsf -R --files-only ss:projects' | grep -q c2.jsonl"
+# Нельзя перенести метки забытых — на новое хранилище не переходим, запись о прежнем остаётся
+mkdir -p "$T/s3/bfail"; goto NC bfail; was=$(stid NC); run NC now >/dev/null; goto NC bwipe
+sid0=$(stid NC); mkdir -p "$T/s3/bfail2"; run NC now >/dev/null; sid1=$(stid NC); goto NC bfail
+fdir=$(at NC "rclone cryptdecode --reverse ss: forgotten" | cut -f2 | tr -d " ")
+check "запись меняется вместе с хранилищем и возвращается с ним" test "$sid0" != "$was" -a "$sid1" = "$was"
+rm -f "$T/s3/bfail/v1/$fdir/"*; chmod a-w "$T/s3/bfail/v1/$fdir"
+check "метки забытых не перенести: ошибка" not run NC now
+check "ошибка названа" contains "$(stf NC error)" "не удалось перейти на другое хранилище"
+check "запись о хранилище прежняя, состояние цело" test "$(stid NC)" = "$was" -a -f "$(stf NC engine/projects.json)"
+chmod u+w "$T/s3/bfail/v1/$fdir"; run NC now >/dev/null
+check "потом метка на месте" sh -c "$(declare -f at); T='$T' here='$here'; at NC 'rclone lsf ss:forgotten' | grep -qx $N1"
+
 echo "== Мелочи"
 src() { CLAUDE_CONFIG_DIR="$T/A" XDG_CONFIG_HOME="$T/A/config" XDG_STATE_HOME="$T/A/state" bash -c "source '$here/bin/sessync' version >/dev/null; $1"; }
 hostid_ok() { env -u SESSYNC_HOST bash -c "source '$here/bin/sessync' version >/dev/null; host_id" | grep -Eq -- '-[0-9A-F]{8}$'; }
@@ -1629,6 +1775,47 @@ check "rclone: ключи S3 не спрашивались" not shown M6 'S3 Acc
 check "rclone: папка создана, контрольный файл записан" test -d "$T/rc-setup/sessync/v1-check"
 say M6 -tmp-st r1 "через rclone после setup"
 check "rclone: синхронизация работает" sm M6 now
+
+echo "== setup --storage и новые ключи или пароль: другое хранилище — объединение, то же — как было"
+swsm() { for m in "$@"; do swset $m; mkdir -p "$T/$m/keychain"; echo KEY1 > "$T/$m/keychain/s3-access-key"; echo SEC1 > "$T/$m/keychain/s3-secret-key"; echo first-password-1234 > "$T/$m/keychain/passphrase"; done; }
+swsetup() {  # swsetup M bucket access-key password — setup --storage целиком; пустое — оставить
+  tsm "$1" 'setup --storage' --expect 'Выбор [1-5]:' --send 4 --expect 'Адрес (endpoint' --send "${5:-https://s3.example.net}" \
+    --expect 'Регион (Enter' --send '' --expect 'Имя бакета:' --send "$2" \
+    --expect 'S3 Access Key уже есть' --secret "$3" --expect 'S3 Secret Key уже есть' --secret '' \
+    --expect 'Пароль шифрования уже есть' --secret "$4" --expect 'Готово:' --expect '[Y/n]' --send n \
+    --expect 'Выбор [1-3]' --send '' --expect 'Первая синхронизация'
+}
+mkdir -p "$T/s3/bs1" "$T/s3/bs2"; swsm PA PB
+for m in PA PB; do printf 'BUCKET=bs1\nENDPOINT=https://s3.example.net\nPROVIDER=Other\nSETTINGS=all\n' > "$T/$m/config/sessync/config"; done
+mkdir -p "$T/PA/agents"; for i in 1 2 3 4; do say PA -tmp-w w$i "общая $i"; echo "$i" > "$T/PA/agents/w$i.md"; done
+sm PA now >/dev/null; sm PB now >/dev/null
+gone() { test ! -e "$T/$1/projects/-tmp-w/$2.jsonl" -a ! -e "$T/$1/agents/$2.md"; }
+kept() { test -f "$T/$1/projects/-tmp-w/$2.jsonl" -a -f "$T/$1/agents/$2.md"; }
+psw() { sm "$1" now >/dev/null; }
+was=$(stid PA)
+check "то же хранилище (адрес с / на конце), новые ключи: setup проходит" swsetup PA bs1 KEY2 '' https://s3.example.net/
+rm "$T/PA/projects/-tmp-w/w1.jsonl" "$T/PA/agents/w1.md"; psw PA; psw PB
+check "ключи сменились — запись та же, удаление дошло до другого Mac, а не отменилось" sh -c "$(declare -f gone); T='$T'; test '$(stid PA)' = '$was' && gone PA w1 && gone PB w1"
+say PA -tmp-w onlya "только здесь"; echo 5 > "$T/PA/agents/onlya.md"; sm PA now >/dev/null
+# состояние прежней версии: setup сам записывает, о каком хранилище оно было
+rm "$(stf PA engine/storage)" "$(stf PB engine/storage)"
+check "PB: setup --storage на новый бакет" swsetup PB bs2 '' ''
+psw PB
+check "PA: setup --storage на новый бакет" swsetup PA bs2 '' ''
+check "PA: первая сверка проходит" sm PA now
+check "PA: своё не удалено" kept PA onlya
+psw PB
+check "PB: получил его" kept PB onlya
+# новый пароль: хранилище заведено заново по тому же адресу, PB наполнил его первым
+rm -rf "$T/s3/bs2"; mkdir -p "$T/s3/bs2"; say PA -tmp-w neva "ещё не видел PB"; echo 6 > "$T/PA/agents/neva.md"
+check "PB: новый пароль" swsetup PB bs2 '' second-password-5678
+rm "$T/PB/projects/-tmp-w/w2.jsonl" "$T/PB/agents/w2.md"; psw PB
+check "PA: новый пароль" swsetup PA bs2 '' second-password-5678
+check "PA: сверка проходит" sm PA now
+check "тот же адрес с новым паролем: ничего не удалено" sh -c "$(declare -f kept); T='$T'; kept PA w2 && kept PA neva && kept PA onlya"
+psw PB
+check "PB: получил то, чего у него не было" sh -c "$(declare -f kept); T='$T'; kept PB w2 && kept PB neva"
+check "пароль на экран не попал" sh -c "! grep -qF second-password '$T/PA.out' '$T/PB.out' && ! grep -rqF second-password '$T/PA/state' '$T/PB/state'"
 
 echo "== sessync export: ключи и пароль по одному через буфер обмена (тестовый, не общий)"
 pbx="sessync-test-export-$$"
